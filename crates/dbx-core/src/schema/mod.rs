@@ -8103,7 +8103,7 @@ done
     }
 
     #[test]
-    fn mysql_jdbc_table_status_maps_overview_fields() {
+    fn mysql_jdbc_table_overview_maps_information_schema_fields() {
         let mut result = statistics_query_result(vec![vec![
             serde_json::json!("orders"),
             serde_json::json!(834086),
@@ -8113,10 +8113,11 @@ done
             serde_json::json!(860743),
             serde_json::json!("2026-10-15 11:15:50"),
         ]]);
-        result.columns = ["Name", "Rows", "Data_length", "Index_length", "Engine", "Auto_increment", "Update_time"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        result.columns =
+            ["TABLE_NAME", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH", "ENGINE", "AUTO_INCREMENT", "UPDATE_TIME"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
         let stats = super::mysql_jdbc_object_statistics_from_query_result(result, "app");
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].name, "orders");
@@ -8126,6 +8127,21 @@ done
         assert_eq!(stats[0].engine.as_deref(), Some("InnoDB"));
         assert_eq!(stats[0].auto_increment.as_deref(), Some("860743"));
         assert_eq!(stats[0].updated_at.as_deref(), Some("2026-10-15 11:15:50"));
+    }
+
+    #[test]
+    fn mysql_jdbc_table_overview_keeps_every_paged_row() {
+        let mut result = statistics_query_result(vec![
+            vec![serde_json::json!("orders"), serde_json::json!(10), serde_json::json!(2048), serde_json::json!(512)],
+            vec![serde_json::json!("users"), serde_json::json!(20), serde_json::json!(4096), serde_json::json!(1024)],
+        ]);
+        result.columns =
+            ["TABLE_NAME", "TABLE_ROWS", "DATA_LENGTH", "INDEX_LENGTH"].into_iter().map(str::to_string).collect();
+        let stats = super::mysql_jdbc_object_statistics_from_query_result(result, "app");
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].name, "orders");
+        assert_eq!(stats[1].name, "users");
+        assert_eq!(stats[1].total_bytes, Some(5120));
     }
 
     #[tokio::test]
@@ -9278,22 +9294,42 @@ async fn list_object_statistics_once(
     try_sqlserver!(pool_handle, list_object_statistics, schema);
     if let Some(PoolKind::ExternalDriver { config, session, .. }) = pool_handle.as_ref() {
         if is_mysql_external_driver_config(config.as_ref()) {
-            let sql = format!("SHOW TABLE STATUS FROM {}", mysql_ident(database));
-            let result: db::QueryResult = session
-                .invoke_with_timeout(
-                    "executeQuery",
-                    serde_json::json!({
-                        "connection": config.as_ref(),
-                        "database": database,
-                        "schema": schema,
-                        "sql": sql,
-                        "maxRows": 10_000,
-                        "fetchSize": 1000,
-                    }),
-                    agent_metadata_timeout(Some(config.as_ref())),
-                )
-                .await?;
-            return Ok(mysql_jdbc_object_statistics_from_query_result(result, database));
+            // SHOW TABLE STATUS 无法分页，超过单次 maxRows 的表会静默丢失统计；
+            // information_schema.TABLES 提供同样的字段，且能按表名稳定分页取全量。
+            const PAGE_SIZE: usize = 1_000;
+            const MAX_PAGES: usize = 1_000;
+            let mut statistics = Vec::new();
+            let mut offset = 0usize;
+            for _ in 0..MAX_PAGES {
+                let sql = format!(
+                    "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COLLATION, ROW_FORMAT, AVG_ROW_LENGTH, MAX_DATA_LENGTH, CHECK_TIME, DATA_FREE \
+                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME LIMIT {} OFFSET {}",
+                    sql_string_literal(database),
+                    PAGE_SIZE,
+                    offset
+                );
+                let result: db::QueryResult = session
+                    .invoke_with_timeout(
+                        "executeQuery",
+                        serde_json::json!({
+                            "connection": config.as_ref(),
+                            "database": database,
+                            "schema": schema,
+                            "sql": sql,
+                            "maxRows": PAGE_SIZE,
+                            "fetchSize": 1000,
+                        }),
+                        agent_metadata_timeout(Some(config.as_ref())),
+                    )
+                    .await?;
+                let row_count = result.rows.len();
+                statistics.extend(mysql_jdbc_object_statistics_from_query_result(result, database));
+                if row_count < PAGE_SIZE {
+                    break;
+                }
+                offset += row_count;
+            }
+            return Ok(statistics);
         }
         // Generic JDBC connections have no `listObjectStatistics` RPC, so the
         // vendor statistics SQL is issued over the plugin's query channel.
@@ -9422,10 +9458,10 @@ fn mysql_jdbc_object_statistics_from_query_result(
     database: &str,
 ) -> Vec<db::ObjectStatistics> {
     let column = |name: &str| result.columns.iter().position(|candidate| candidate.eq_ignore_ascii_case(name));
-    let Some(name_index) = column("Name") else { return Vec::new() };
-    let rows_index = column("Rows");
-    let data_length_index = column("Data_length");
-    let index_length_index = column("Index_length");
+    let Some(name_index) = column("TABLE_NAME") else { return Vec::new() };
+    let rows_index = column("TABLE_ROWS");
+    let data_length_index = column("DATA_LENGTH");
+    let index_length_index = column("INDEX_LENGTH");
     result
         .rows
         .iter()
@@ -9445,17 +9481,17 @@ fn mysql_jdbc_object_statistics_from_query_result(
                 total_bytes: (data_length.is_some() || index_length.is_some())
                     .then(|| data_length.unwrap_or(0).saturating_add(index_length.unwrap_or(0))),
                 data_length,
-                engine: text("Engine"),
-                created_at: text("Create_time"),
-                updated_at: text("Update_time"),
-                collation: text("Collation"),
-                row_format: text("Row_format"),
-                avg_row_length: number("Avg_row_length"),
-                max_data_length: number("Max_data_length"),
-                check_time: text("Check_time"),
+                engine: text("ENGINE"),
+                created_at: text("CREATE_TIME"),
+                updated_at: text("UPDATE_TIME"),
+                collation: text("TABLE_COLLATION"),
+                row_format: text("ROW_FORMAT"),
+                avg_row_length: number("AVG_ROW_LENGTH"),
+                max_data_length: number("MAX_DATA_LENGTH"),
+                check_time: text("CHECK_TIME"),
                 index_length,
-                auto_increment: text("Auto_increment"),
-                data_free: number("Data_free"),
+                auto_increment: text("AUTO_INCREMENT"),
+                data_free: number("DATA_FREE"),
             })
         })
         .collect()
