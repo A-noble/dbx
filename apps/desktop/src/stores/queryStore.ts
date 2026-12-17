@@ -4421,7 +4421,7 @@ export const useQueryStore = defineStore("query", () => {
       isCancelling: false,
       isExplaining: false,
       mode: "objects",
-      pinned: true,
+      pinned: false,
       objectBrowser: { navigator: true, schema, catalog, filter, initialObjectFilter: filter === "tables" || filter === "events" ? filter : undefined, selectedObjectName },
     });
   }
@@ -5886,7 +5886,6 @@ export const useQueryStore = defineStore("query", () => {
       return;
     }
     if (waitForPlDebugRelease(tab, () => closeTab(id, { force, skipHistory, discardDraft }))) return;
-    if (tab.objectBrowser?.navigator && !force) return;
     if (needsDefaultQuerySave(tab) || (tab.isDefaultQuery && defaultQuerySaves.has(id))) {
       void flushDefaultQuery(tab)
         .then(() => closeTab(id, { force, skipHistory, discardDraft }))

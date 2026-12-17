@@ -2047,6 +2047,8 @@ watch(
   () => connectionStore.selectedTreeNodeId,
   (nodeId) => {
     if (!appReady.value || !nodeId || connectionStore.selectedTreeNodeIds.length > 1) return;
+    // 跟随侧栏的导航器是显式可选项：未开启时普通树选择不创建也不切走活动查询标签。
+    if (!settingsStore.editorSettings.sidebarBrowseObjectsOnDatabaseActivation) return;
     const node = findTreeNodeById(connectionStore.treeNodes, nodeId);
     if (!node?.connectionId) return;
     const config = connectionStore.getConfig(node.connectionId);
