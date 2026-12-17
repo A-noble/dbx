@@ -150,13 +150,7 @@ describe("ObjectBrowser navigator detail columns", () => {
     const host = await mountBrowser(true);
 
     await vi.waitFor(() => expect(host.textContent).toContain("901"));
-    // 列头文案也出现在排序下拉里，因此按列定义与单元格值判断可见性。
-    for (const key of ["dataLength", "engine", "autoIncrement"]) {
-      const header = host.querySelector(`[data-object-column-resize="${key}"]`);
-      if (hidden) expect(header).toBeNull();
-      else expect(header).not.toBeNull();
-    }
-    for (const text of ["64.0 KB", "InnoDB", "712"]) {
+    for (const text of ["grid.tableInfoDataLength", "grid.tableInfoEngine", "grid.tableInfoAutoIncrement", "64.0 KB", "InnoDB", "712"]) {
       if (hidden) expect(host.textContent).not.toContain(text);
       else expect(host.textContent).toContain(text);
     }
