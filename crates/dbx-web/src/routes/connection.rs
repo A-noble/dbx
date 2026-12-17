@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -11,8 +11,8 @@ use dbx_core::connection::{
     connection_configs_pool_equivalent, connection_configs_session_credentials_compatible, AppState, PoolKind,
 };
 use dbx_core::models::connection::{
-    ConnectionConfig, ConnectionIdleClosedEvent, ConnectionLivenessMessage, ConnectionTestResult,
-    DatabaseConnectionInfo, DatabaseType,
+    ConnectionConfig, ConnectionConnectResult, ConnectionIdleClosedEvent, ConnectionLivenessMessage,
+    ConnectionResponse, ConnectionTestResult, DatabaseConnectionInfo, DatabaseType,
 };
 use dbx_core::nacos::config::{
     take_transient_passwords, NACOS_CONSOLE_SESSION_PASSWORD, NACOS_PRIMARY_SESSION_PASSWORD,
@@ -25,6 +25,7 @@ use dbx_core::salesforce_oauth::{
     SfDevicePoll, SfOauthParams, SfRefreshedToken, SfTokenSet,
 };
 use dbx_core::session_credentials::{PurposeSessionCredentialWriteToken, SessionCredentialWriteToken};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::session_token_from_headers;
@@ -44,6 +45,14 @@ struct NoSaveRuntimeSecrets {
 struct SessionCredentialWrites {
     primary: Option<SessionCredentialWriteToken>,
     purposes: Vec<PurposeSessionCredentialWriteToken>,
+}
+
+fn connection_credential_owner(state: &WebState, headers: &HeaderMap) -> String {
+    if state.password_disabled {
+        String::new()
+    } else {
+        session_token_from_headers(headers).unwrap_or_default()
+    }
 }
 
 fn prepare_runtime_config(mut config: ConnectionConfig) -> (ConnectionConfig, NoSaveRuntimeSecrets) {
@@ -290,15 +299,39 @@ async fn apply_mongo_legacy_driver_profile(state: &WebState, config: &Connection
 /// The core connector can choose the Legacy Agent after a native MongoDB
 /// handshake failure. Keep Web's runtime and saved profile aligned so the UI
 /// does not expose native-only collection rename for that session.
-async fn sync_mongo_legacy_driver_fallback(state: &WebState, config: &ConnectionConfig) -> Result<(), AppError> {
+async fn sync_mongo_legacy_driver_fallback(
+    state: &WebState,
+    config: &ConnectionConfig,
+    receipt: &dbx_core::connection::ConnectionPoolReceipt,
+) -> Result<(), AppError> {
     if config.db_type != DatabaseType::MongoDb {
         return Ok(());
     }
-    let uses_legacy_agent = matches!(state.app.pool_handle(&config.id).await, Some(PoolKind::Agent(_)));
+    let uses_legacy_agent = matches!(state.app.pool_handle_for_receipt(receipt).await, Some(PoolKind::Agent(_)));
     if !uses_legacy_agent {
         return Ok(());
     }
     apply_mongo_legacy_driver_profile(state, config).await
+}
+
+/// Temporary ZooKeeper tests own a unique probe ID, including any published pool.
+struct ZooKeeperTestCleanup {
+    pending: Option<(Arc<AppState>, ConnectionConfig)>,
+}
+
+impl Drop for ZooKeeperTestCleanup {
+    fn drop(&mut self) {
+        if let Some((app, config)) = self.pending.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    app.remove_connection_pools(&config.id).await;
+                    app.reset_connection_transport_for_config(&config.id, &config).await;
+                    app.configs.write().await.remove(&config.id);
+                    app.session_credentials.clear_connection(&config.id);
+                });
+            }
+        }
+    }
 }
 
 async fn with_temporary_connection_config<T, F, Fut>(
@@ -322,9 +355,14 @@ where
     let owner = dbx_core::session_credentials::current_credential_owner().unwrap_or_default();
     record_session_credentials(app, &owner, &temp_id, &secrets, false);
     app.configs.write().await.insert(temp_id.clone(), config.clone());
+    let mut cancellation = ZooKeeperTestCleanup {
+        pending: (config.db_type == DatabaseType::ZooKeeper && config.has_effective_transport_layers())
+            .then(|| (app.clone(), config.clone())),
+    };
     let result = test(temp_id.clone(), config).await;
     app.configs.write().await.remove(&temp_id);
     app.session_credentials.clear_connection(&temp_id);
+    cancellation.pending = None;
     result
 }
 
@@ -346,12 +384,13 @@ async fn run_prepared_temporary_connection_test(
     include_database_info: bool,
 ) -> Result<ConnectionTestResult, String> {
     if config.db_type == DatabaseType::Plugin {
+        let attempt = app.connection_endpoint_attempt(&temp_id, &config).await?;
         let result = async {
-            let endpoint = app.plugin_connection_endpoint(&temp_id, &config).await?;
+            let endpoint = attempt.endpoint?;
             app.plugin_host.test_connection(&config, &endpoint.host, endpoint.port, endpoint.proxy).await
         }
         .await;
-        app.reset_connection_transport_for_config(&temp_id, &config).await;
+        app.reset_connection_transport_if_current(&temp_id, &attempt.stamp).await;
         return result;
     }
 
@@ -445,12 +484,42 @@ pub async fn test_connection(
         .map_err(AppError::from)
 }
 
+#[derive(Deserialize)]
+pub struct ChangeExpiredPasswordRequest {
+    pub config: ConnectionConfig,
+    #[serde(alias = "newPassword")]
+    pub new_password: String,
+}
+
 pub async fn test_connection_with_info(
     State(state): State<Arc<WebState>>,
     Json(body): Json<ConnectRequest>,
 ) -> Result<Json<ConnectionTestResult>, AppError> {
     let config = state.resolve_connection_credentials(body.config).await?;
     run_temporary_connection_test(&state.app, config, true).await.map(Json).map_err(AppError::from)
+}
+
+pub async fn change_expired_password(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(body): Json<ChangeExpiredPasswordRequest>,
+) -> Result<Json<()>, AppError> {
+    let owner = connection_credential_owner(&state, &headers);
+    let config = state.resolve_connection_credentials(body.config).await?;
+    state
+        .app
+        .change_expired_mysql_password(&config, &body.new_password, Some(owner.as_str()))
+        .await
+        .map(Json)
+        .map_err(AppError::from)
+}
+
+pub async fn connection_parameters(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<ConnectRequest>,
+) -> Result<Json<dbx_core::connection::parameters::ConnectionParameterMetadata>, AppError> {
+    let config = state.resolve_connection_credentials(body.config).await?;
+    state.app.connection_parameter_metadata(&config).await.map(Json).map_err(AppError::from)
 }
 
 pub async fn test_ssh_tunnel(
@@ -466,6 +535,14 @@ pub async fn connect_db(
     headers: HeaderMap,
     Json(body): Json<ConnectRequest>,
 ) -> Result<Json<String>, AppError> {
+    connect_db_with_info(State(state), headers, Json(body)).await.map(|Json(result)| Json(result.id))
+}
+
+pub async fn connect_db_with_info(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(body): Json<ConnectRequest>,
+) -> Result<Json<ConnectionConnectResult>, AppError> {
     let config = state.resolve_connection_credentials(body.config).await?;
     // 演示模式：只允许连接已保存的连接，端点身份以存储为准，防止伪造 body
     // 配置把服务器拨向任意主机（见 demo 模块）。
@@ -482,80 +559,111 @@ pub async fn connect_db(
     }
     let app = &state.app;
     let connection_id = config.id.clone();
-    let owner = session_token_from_headers(&headers).unwrap_or_default();
-    let attempt = app.begin_connection_attempt_with_client_attempt(&connection_id, body.client_attempt).await;
+    let permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::Connections(vec![connection_id.clone()]),
+    )
+    .await?;
+    let owner = connection_credential_owner(&state, &headers);
+    permit
+        .after_debug_cleanup_with_error(async {
+            let attempt = app.begin_connection_attempt_with_client_attempt(&connection_id, body.client_attempt).await;
 
-    // save_password=false 连接：
-    // 1) 先把本次输入的密码按 owner（登录会话）记入内存会话凭据仓库，供池创建/
-    //    池重建按 owner 读取（见 apply_session_credential）；
-    // 2) 存入全局运行态 configs 的配置必须脱敏（password 恒为空），禁止明文驻留
-    //    AppState.configs——否则其他登录会话借池重建即可读到它，绕过 owner 隔离。
-    // 只有本次请求确实写入/替换了会话凭据（输入了非空密码）时，才需要在连接
-    // 失败时回滚它；无密码重连复用的是既有有效凭据，失败不应清掉它，否则瞬时的
-    // 数据库/网络抖动就会让"本次会话内记住密码"失效、下次又弹窗。
-    let (mut runtime_config, runtime_secrets) = prepare_runtime_config(config.clone());
-    dbx_core::query::plugin_plan::invalidate_gaussdb_dws_product_version(&mut runtime_config);
-    let session_credential_writes = record_session_credentials(
-        app,
-        &owner,
-        &connection_id,
-        &runtime_secrets,
-        config.db_type == DatabaseType::Nacos,
-    );
+            // save_password=false 连接：
+            // 1) 先把本次输入的密码按 owner（登录会话）记入内存会话凭据仓库，供池创建/
+            //    池重建按 owner 读取（见 apply_session_credential）；
+            // 2) 存入全局运行态 configs 的配置必须脱敏（password 恒为空），禁止明文驻留
+            //    AppState.configs——否则其他登录会话借池重建即可读到它，绕过 owner 隔离。
+            // 只有本次请求确实写入/替换了会话凭据（输入了非空密码）时，才需要在连接
+            // 失败时回滚它；无密码重连复用的是既有有效凭据，失败不应清掉它，否则瞬时的
+            // 数据库/网络抖动就会让"本次会话内记住密码"失效、下次又弹窗。
+            let (mut runtime_config, runtime_secrets) = prepare_runtime_config(config.clone());
+            dbx_core::query::plugin_plan::invalidate_gaussdb_dws_product_version(&mut runtime_config);
+            let session_credential_writes = record_session_credentials(
+                app,
+                &owner,
+                &connection_id,
+                &runtime_secrets,
+                config.db_type == DatabaseType::Nacos,
+            );
 
-    app.remove_connection_pools_detached(&connection_id).await;
-    app.nacos_registry.drop_connection(&connection_id).await;
-    app.reset_connection_transport_for_config(&connection_id, &runtime_config).await;
-    app.configs.write().await.insert(connection_id.clone(), runtime_config);
-
-    if config.db_type == dbx_core::models::connection::DatabaseType::Plugin {
-        let endpoint = match app.plugin_connection_endpoint(&connection_id, &config).await {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                app.reset_connection_transport_for_config(&connection_id, &config).await;
-                rollback_session_credential_writes(app, &session_credential_writes);
-                return Err(AppError::from(error));
+            // Plugin connection/connect refreshes the sidecar's registration in place.
+            // Closing the old pool after this request would send a late
+            // connection/disconnect and remove the refreshed registration.
+            if config.db_type == DatabaseType::Plugin {
+                app.drop_connection_pools_without_close_checked(&connection_id).await.map_err(AppError::from)?;
+            } else {
+                app.remove_connection_pools_detached_checked(&connection_id).await.map_err(AppError::from)?;
             }
-        };
-        if let Err(error) = app.ensure_current_connection_attempt(&connection_id, Some(attempt)).await {
-            app.reset_connection_transport_for_config(&connection_id, &config).await;
-            rollback_session_credential_writes(app, &session_credential_writes);
-            return Err(AppError::from(error));
-        }
-        let handle =
-            match app.plugin_host.connect_connection(&config, &endpoint.host, endpoint.port, endpoint.proxy).await {
-                Ok(handle) => handle,
-                Err(error) => {
-                    app.reset_connection_transport_for_config(&connection_id, &config).await;
+            app.nacos_registry.drop_connection(&connection_id).await;
+            app.configs.write().await.insert(connection_id.clone(), runtime_config);
+
+            if config.db_type == dbx_core::models::connection::DatabaseType::Plugin {
+                let prepared = match app.connection_endpoint_attempt(&connection_id, &config).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        rollback_session_credential_writes(app, &session_credential_writes);
+                        return Err(AppError::from(error));
+                    }
+                };
+                let result = async {
+                    let endpoint = prepared.endpoint?;
+                    app.ensure_current_connection_attempt(&connection_id, Some(attempt)).await?;
+                    let handle = app
+                        .plugin_host
+                        .connect_connection(&config, &endpoint.host, endpoint.port, endpoint.proxy)
+                        .await?;
+                    let pool = PoolKind::PluginConnection(handle);
+                    app.insert_connection_pool_for_attempt_with_transport(
+                        &connection_id,
+                        attempt,
+                        connection_id.clone(),
+                        pool,
+                        &config,
+                        &prepared.stamp,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    app.reset_connection_transport_if_current(&connection_id, &prepared.stamp).await;
                     rollback_session_credential_writes(app, &session_credential_writes);
                     return Err(AppError::from(error));
                 }
+                return Ok(Json(ConnectionConnectResult { id: connection_id, oracle_connect_variant: None }));
+            }
+
+            let receipt =
+                match app.get_or_create_pool_for_connection_attempt_with_receipt(&connection_id, None, attempt).await {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        // 连接失败：仅回滚本次请求刚写入的会话凭据，避免前端误判"已记住密码"而用
+                        // 失败密码免弹窗重试；无密码重连复用的既有凭据不受瞬时失败影响。
+                        rollback_session_credential_writes(app, &session_credential_writes);
+                        return Err(AppError::from(error));
+                    }
+                };
+            if let Err(error) = sync_mongo_legacy_driver_fallback(&state, &config, &receipt).await {
+                app.discard_connection_pool_receipt(&receipt).await;
+                rollback_session_credential_writes(app, &session_credential_writes);
+                return Err(error);
+            }
+
+            let oracle_connect_variant = if state.demo_mode {
+                None
+            } else {
+                match app.remember_oracle_connect_variant(&config, attempt, &receipt).await {
+                    Ok(variant) => variant,
+                    Err(_) => {
+                        log::warn!("Could not remember the successful Oracle connection mode");
+                        None
+                    }
+                }
             };
-        let pool = PoolKind::PluginConnection(handle);
-        if let Err(error) =
-            app.insert_connection_pool_for_attempt(&connection_id, attempt, connection_id.clone(), pool, &config).await
-        {
-            app.reset_connection_transport_for_config(&connection_id, &config).await;
-            rollback_session_credential_writes(app, &session_credential_writes);
-            return Err(AppError::from(error));
-        }
-        return Ok(Json(connection_id));
-    }
-
-    if let Err(error) = app.get_or_create_pool_for_connection_attempt(&connection_id, None, attempt).await {
-        // 连接失败：仅回滚本次请求刚写入的会话凭据，避免前端误判"已记住密码"而用
-        // 失败密码免弹窗重试；无密码重连复用的既有凭据不受瞬时失败影响。
-        rollback_session_credential_writes(app, &session_credential_writes);
-        return Err(AppError::from(error));
-    }
-    if let Err(error) = sync_mongo_legacy_driver_fallback(&state, &config).await {
-        app.remove_connection_pools_detached(&connection_id).await;
-        app.reset_connection_transport_for_config(&connection_id, &config).await;
-        rollback_session_credential_writes(app, &session_credential_writes);
-        return Err(error);
-    }
-
-    Ok(Json(connection_id))
+            Ok(Json(ConnectionConnectResult { id: connection_id, oracle_connect_variant }))
+        })
+        .await
 }
 
 pub async fn connected_database_info(
@@ -584,20 +692,42 @@ pub async fn save_connection_database_info(
 
 pub async fn unlock_connection_writes(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(body): Json<UnlockConnectionWritesRequest>,
 ) -> Result<Json<WriteUnlockStateResponse>, AppError> {
     if !state.app.configs.read().await.contains_key(&body.connection_id) {
         return Err(AppError::from("Connection not found".to_string()));
     }
+    let _permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::WriteProtection {
+            connection_id: body.connection_id.clone(),
+            credential_owner: dbx_core::session_credentials::current_credential_owner(),
+        },
+    )
+    .await?;
     let remaining_ms =
-        state.app.write_unlock_windows.unlock(&body.connection_id, body.duration_secs).await.map_err(AppError::from)?;
+        dbx_core::query::unlock_connection_writes_core(&state.app, &body.connection_id, body.duration_secs)
+            .await
+            .map_err(AppError::from)?;
     Ok(Json(WriteUnlockStateResponse { remaining_ms }))
 }
 
 pub async fn lock_connection_writes(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(body): Json<ConnectionIdentifierQuoteRequest>,
 ) -> Result<Json<()>, AppError> {
+    let _permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::WriteProtection {
+            connection_id: body.connection_id.clone(),
+            credential_owner: dbx_core::session_credentials::current_credential_owner(),
+        },
+    )
+    .await?;
     state.app.write_unlock_windows.lock(&body.connection_id).await;
     Ok(Json(()))
 }
@@ -635,25 +765,64 @@ pub async fn connection_final_proxy_port(
     // Tunnel resolution needs a runtime config lookup, but a no-save password
     // must never enter the shared Web config cache and bypass owner isolation.
     let (stored_config, runtime_secrets) = prepare_runtime_config(runtime_config.clone());
-    app.configs.write().await.insert(connection_id.clone(), stored_config);
-
-    let (_, port) = app.connection_host_port(&connection_id, &db_config).await.map_err(AppError::from)?;
-    let owner = session_token_from_headers(&headers).unwrap_or_default();
-    record_session_credentials(
-        app,
-        &owner,
-        &connection_id,
-        &runtime_secrets,
-        runtime_config.db_type == DatabaseType::Nacos,
-    );
-    Ok(Json(port))
+    for _ in 0..3 {
+        let allowed = {
+            let current = app.configs.read().await;
+            plan_connection_config_sync(
+                &current,
+                ConnectionConfigSyncInput::Delta(std::slice::from_ref(&stored_config), &[]),
+            )
+            .protected_mutation_ids
+        };
+        let permit = super::pl_debug::claim_mutation(
+            &state,
+            &headers,
+            dbx_core::query::pl_debug::PlDebugMutationScope::Connections(allowed.clone()),
+        )
+        .await?;
+        let port = permit
+            .after_debug_cleanup_with_error(async {
+                let mut current = app.configs.write().await;
+                let plan = plan_connection_config_sync(
+                    &current,
+                    ConnectionConfigSyncInput::Delta(std::slice::from_ref(&stored_config), &[]),
+                );
+                if !plan.protected_mutation_ids.iter().all(|id| allowed.contains(id)) {
+                    return Ok(None);
+                }
+                current.insert(connection_id.clone(), stored_config.clone());
+                drop(current);
+                let (_, port) = app.connection_host_port(&connection_id, &db_config).await.map_err(AppError::from)?;
+                let owner = connection_credential_owner(&state, &headers);
+                record_session_credentials(
+                    app,
+                    &owner,
+                    &connection_id,
+                    &runtime_secrets,
+                    runtime_config.db_type == DatabaseType::Nacos,
+                );
+                Ok::<_, AppError>(Some(port))
+            })
+            .await?;
+        if let Some(port) = port {
+            return Ok(Json(port));
+        }
+    }
+    Err(AppError::conflict("Connection configuration changed while preparing the proxy; reload before trying again"))
 }
 
 pub async fn disconnect_db(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(body): Json<DisconnectRequest>,
 ) -> Result<Json<()>, AppError> {
     let app = &state.app;
+    let permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::Connections(vec![body.connection_id.clone()]),
+    )
+    .await?;
 
     let should_disconnect = if let Some(client_attempt) = body.client_attempt {
         app.supersede_connection_attempt_if_client_attempt(&body.connection_id, client_attempt).await
@@ -664,15 +833,19 @@ pub async fn disconnect_db(
     if !should_disconnect {
         return Ok(Json(()));
     }
-    app.running_queries.cancel_connection(&body.connection_id);
-    app.remove_connection_pools_detached(&body.connection_id).await;
-    app.nacos_registry.drop_connection(&body.connection_id).await;
-    #[cfg(feature = "mq-admin")]
-    app.mq_registry.drop_connection(&body.connection_id).await;
-    app.reset_connection_transport(&body.connection_id).await;
-    release_runtime_config_on_disconnect(app, &body.connection_id).await;
+    permit
+        .after_debug_cleanup_with_error(async {
+            app.running_queries.cancel_connection(&body.connection_id);
+            app.remove_connection_pools_checked(&body.connection_id).await.map_err(AppError::from)?;
+            app.nacos_registry.drop_connection(&body.connection_id).await;
+            #[cfg(feature = "mq-admin")]
+            app.mq_registry.drop_connection(&body.connection_id).await;
+            app.reset_connection_transport_checked(&body.connection_id).await.map_err(AppError::from)?;
+            release_runtime_config_on_disconnect(app, &body.connection_id).await;
 
-    Ok(Json(()))
+            Ok(Json(()))
+        })
+        .await
 }
 
 pub async fn check_connection_health(
@@ -711,13 +884,17 @@ fn liveness_sse_event(message: &ConnectionLivenessMessage) -> Option<Event> {
 pub async fn connection_liveness_events(
     State(state): State<Arc<WebState>>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(connection_liveness_stream(&state).map(Ok)).keep_alive(KeepAlive::default())
+}
+
+pub(super) fn connection_liveness_stream(state: &WebState) -> impl futures::Stream<Item = Event> {
     let mut events = state.app.subscribe_connection_liveness();
-    let stream = stream! {
+    stream! {
         loop {
             match events.recv().await {
                 Ok(message) => {
                     if let Some(event) = liveness_sse_event(&message) {
-                        yield Ok(event);
+                        yield event;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -727,14 +904,13 @@ pub async fn connection_liveness_events(
                     // this stream exists to prevent.
                     log::warn!("Web connection liveness stream skipped {skipped} messages; requesting a resync");
                     if let Some(event) = liveness_sse_event(&ConnectionLivenessMessage::Resync) {
-                        yield Ok(event);
+                        yield event;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-    };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    }
 }
 
 /// Serialise one idle-closed message for the SSE stream, or `None` when serialisation fails.
@@ -756,13 +932,17 @@ fn idle_closed_sse_event(event: &ConnectionIdleClosedEvent) -> Option<Event> {
 pub async fn connection_idle_closed_events(
     State(state): State<Arc<WebState>>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(connection_idle_closed_stream(&state).map(Ok)).keep_alive(KeepAlive::default())
+}
+
+pub(super) fn connection_idle_closed_stream(state: &WebState) -> impl futures::Stream<Item = Event> {
     let mut events = state.app.subscribe_connection_idle_closed();
-    let stream = stream! {
+    stream! {
         loop {
             match events.recv().await {
                 Ok(event) => {
                     if let Some(event) = idle_closed_sse_event(&event) {
-                        yield Ok(event);
+                        yield event;
                     }
                 }
                 // 丢弃事件不影响正确性：前端下次触发查询时会经 `ensureConnected` 自动重连，
@@ -773,8 +953,7 @@ pub async fn connection_idle_closed_events(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-    };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    }
 }
 
 /// 启动「空闲自动断开」定时清扫（issue #12112）。
@@ -821,7 +1000,7 @@ pub async fn session_credential_status(
     headers: HeaderMap,
     Json(body): Json<SessionCredentialStatusRequest>,
 ) -> Result<Json<bool>, AppError> {
-    let owner = session_token_from_headers(&headers).unwrap_or_default();
+    let owner = connection_credential_owner(&state, &headers);
     Ok(Json(state.app.session_credentials.has(&owner, &body.connection_id)))
 }
 
@@ -832,7 +1011,7 @@ pub async fn forget_session_credential(
     headers: HeaderMap,
     Json(body): Json<SessionCredentialStatusRequest>,
 ) -> Result<Json<()>, AppError> {
-    let owner = session_token_from_headers(&headers).unwrap_or_default();
+    let owner = connection_credential_owner(&state, &headers);
     if !state.app.session_credentials.has(&owner, &body.connection_id) {
         return Err(AppError::from(format!(
             "Connection has no transient session credential to forget: {}",
@@ -848,7 +1027,7 @@ pub async fn replace_nacos_session_credential(
     headers: HeaderMap,
     Json(body): Json<ReplaceNacosSessionCredentialRequest>,
 ) -> Result<Json<()>, AppError> {
-    let owner = session_token_from_headers(&headers).unwrap_or_default();
+    let owner = connection_credential_owner(&state, &headers);
     state
         .app
         .replace_nacos_session_credential(&owner, &body.connection_id, &body.username, &body.password)
@@ -901,144 +1080,378 @@ pub async fn save_connections(
             .map_err(AppError::from)?;
         }
     }
-    if !body.removed_ids.is_empty() {
-        state.app.storage.delete_connections(&body.removed_ids).await.map_err(AppError::from)?;
+    let owner = connection_credential_owner(&state, &headers);
+    let runtime_configs =
+        configs.iter().map(|config| prepare_runtime_config(config.canonicalized())).collect::<Vec<_>>();
+    let upserts = runtime_configs.iter().map(|(config, _)| config.clone()).collect::<Vec<_>>();
+    for _ in 0..3 {
+        let allowed = {
+            let current = state.app.configs.read().await;
+            plan_connection_config_sync(&current, ConnectionConfigSyncInput::Delta(&upserts, &body.removed_ids))
+                .protected_mutation_ids
+        };
+        let permit = super::pl_debug::claim_mutation(
+            &state,
+            &headers,
+            dbx_core::query::pl_debug::PlDebugMutationScope::Connections(allowed.clone()),
+        )
+        .await?;
+        let attempt = permit
+            .after_debug_cleanup(async {
+                let mut current = state.app.configs.write().await;
+                let plan = plan_connection_config_sync(
+                    &current,
+                    ConnectionConfigSyncInput::Delta(&upserts, &body.removed_ids),
+                );
+                if !plan.protected_mutation_ids.iter().all(|id| allowed.contains(id)) {
+                    return Ok(ConnectionConfigSyncAttempt::NeedsReplan);
+                }
+                state.app.storage.delete_connections(&body.removed_ids).await?;
+                state.app.storage.save_connections(&configs).await?;
+                apply_connection_config_sync(&state, &mut current, &plan);
+                for (config, secrets) in &runtime_configs {
+                    record_session_credentials(
+                        &state.app,
+                        &owner,
+                        &config.id,
+                        secrets,
+                        config.db_type == DatabaseType::Nacos,
+                    );
+                }
+                drop(current);
+                remove_connection_pools_for_connection_ids(&state, &plan.connection_pool_ids_to_drop).await?;
+                drop_nacos_adapters_for_connection_ids(&state, &plan.nacos_adapter_ids_to_drop).await;
+                drop_mq_adapters_for_connection_ids(&state, &plan.mq_adapter_ids_to_drop).await;
+                Ok(ConnectionConfigSyncAttempt::Applied(plan))
+            })
+            .await?;
+        if let ConnectionConfigSyncAttempt::Applied(_) = attempt {
+            return Ok(Json(()));
+        }
     }
-    state.app.storage.save_connections(&configs).await.map_err(AppError::from)?;
-    let owner = session_token_from_headers(&headers).unwrap_or_default();
-    let runtime_configs = configs.iter().cloned().map(prepare_runtime_config).collect::<Vec<_>>();
-    // Saving is an upsert, so the request only describes the connections of this
-    // client. Sync the runtime cache against the whole persisted list instead of
-    // the request payload, otherwise a concurrent save from another client would
-    // drop its runtime config, pool and session credentials.
-    let persisted = state.app.storage.load_connections().await.map_err(AppError::from)?;
-    let sync = sync_connection_configs(&state, &persisted).await;
-    for (config, secrets) in &runtime_configs {
-        record_session_credentials(&state.app, &owner, &config.id, secrets, config.db_type == DatabaseType::Nacos);
-    }
-    remove_connection_pools_for_connection_ids(&state, &sync.connection_pool_ids_to_drop).await;
-    drop_nacos_adapters_for_connection_ids(&state, &sync.nacos_adapter_ids_to_drop).await;
-    drop_mq_adapters_for_connection_ids(&state, &sync.mq_adapter_ids_to_drop).await;
-    Ok(Json(()))
+    Err(AppError::conflict("Connection configuration changed while saving; reload before trying again"))
 }
 
 pub async fn mcp_add_connection(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(body): Json<McpAddConnectionRequest>,
-) -> Result<Json<ConnectionConfig>, AppError> {
+) -> Result<Json<ConnectionResponse>, AppError> {
     let config = state.resolve_connection_credentials(body.config).await?;
+    let permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::Connections(vec![config.id.clone()]),
+    )
+    .await?;
     let saved = state.app.storage.add_connection_for_mcp(config).await.map_err(AppError::from)?;
-    state.app.session_credentials.clear_connection(&saved.id);
-    state.app.remove_connection_pools_detached(&saved.id).await;
-    state.app.configs.write().await.insert(saved.id.clone(), saved.clone());
-    Ok(Json(state.connection_response(saved)))
+    permit
+        .after_debug_cleanup_with_error(async {
+            state.app.session_credentials.clear_connection(&saved.id);
+            state.app.remove_connection_pools_detached_checked(&saved.id).await.map_err(AppError::from)?;
+            state.app.configs.write().await.insert(saved.id.clone(), saved.clone());
+            Ok(Json(state.connection_response(saved)))
+        })
+        .await
+}
+
+pub async fn mcp_update_connection(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(body): Json<dbx_core::storage::McpConnectionCredentialUpdate>,
+) -> Result<Json<dbx_core::storage::McpUpdateConnectionsResult>, AppError> {
+    async fn finish_update(
+        state: &WebState,
+        outcome: dbx_core::storage::McpCredentialUpdateOutcome,
+    ) -> Result<Json<dbx_core::storage::McpUpdateConnectionsResult>, AppError> {
+        if !outcome.updated_configs.is_empty() {
+            let mut configs = state.app.configs.write().await;
+            for config in &outcome.updated_configs {
+                configs.insert(config.id.clone(), config.clone());
+                state.app.session_credentials.clear_connection(&config.id);
+            }
+            drop(configs);
+            for config in &outcome.updated_configs {
+                state.app.remove_connection_pools_detached_checked(&config.id).await.map_err(AppError::from)?;
+                state.app.nacos_registry.drop_connection(&config.id).await;
+                #[cfg(feature = "mq-admin")]
+                state.app.mq_registry.drop_connection(&config.id).await;
+            }
+        }
+        Ok(Json(outcome.result))
+    }
+
+    match &body.target {
+        dbx_core::storage::McpConnectionCredentialTarget::ConnectionId { connection_id } => {
+            let target_id = connection_id.trim().to_string();
+            let scope = if target_id.is_empty() { Vec::new() } else { vec![target_id] };
+            let permit = super::pl_debug::claim_mutation(
+                &state,
+                &headers,
+                dbx_core::query::pl_debug::PlDebugMutationScope::Connections(scope),
+            )
+            .await?;
+            let outcome =
+                state.app.storage.update_connection_credentials_for_mcp(body).await.map_err(AppError::from)?;
+            permit.after_debug_cleanup_with_error(finish_update(&state, outcome)).await
+        }
+        dbx_core::storage::McpConnectionCredentialTarget::Host { .. } => {
+            for _ in 0..3 {
+                let candidate_ids =
+                    state.app.storage.preview_mcp_credential_update_ids(&body).await.map_err(AppError::from)?;
+                let permit = super::pl_debug::claim_mutation(
+                    &state,
+                    &headers,
+                    dbx_core::query::pl_debug::PlDebugMutationScope::Connections(candidate_ids.clone()),
+                )
+                .await?;
+                let allowed_set: HashSet<String> = candidate_ids.into_iter().collect();
+                match state
+                    .app
+                    .storage
+                    .update_connection_credentials_for_mcp_guarded(body.clone(), Some(allowed_set))
+                    .await
+                    .map_err(AppError::from)?
+                {
+                    dbx_core::storage::McpCredentialUpdateAttempt::Applied(outcome) => {
+                        return permit.after_debug_cleanup_with_error(finish_update(&state, outcome)).await;
+                    }
+                    dbx_core::storage::McpCredentialUpdateAttempt::NeedsReplan => continue,
+                }
+            }
+            Err(AppError::conflict("Connection configuration changed while updating credentials; retry the request"))
+        }
+    }
 }
 
 pub async fn mcp_duplicate_connection(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(body): Json<McpDuplicateConnectionRequest>,
-) -> Result<Json<ConnectionConfig>, AppError> {
+) -> Result<Json<ConnectionResponse>, AppError> {
+    let permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::Connections(vec![body.copy_id.clone()]),
+    )
+    .await?;
     let saved = state
         .app
         .storage
         .duplicate_connection_for_mcp(&body.source_id, &body.copy_id, &body.copy_name)
         .await
         .map_err(AppError::from)?;
-    state.app.session_credentials.clear_connection(&saved.id);
-    state.app.remove_connection_pools_detached(&saved.id).await;
-    state.app.configs.write().await.insert(saved.id.clone(), saved.clone());
-    Ok(Json(state.connection_response(saved)))
+    permit
+        .after_debug_cleanup_with_error(async {
+            state.app.session_credentials.clear_connection(&saved.id);
+            state.app.remove_connection_pools_detached_checked(&saved.id).await.map_err(AppError::from)?;
+            state.app.configs.write().await.insert(saved.id.clone(), saved.clone());
+            Ok(Json(state.connection_response(saved)))
+        })
+        .await
 }
 
 pub async fn mcp_remove_connection(
     State(state): State<Arc<WebState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<McpRemoveConnectionRequest>,
 ) -> Result<Json<bool>, AppError> {
     let connection_id = body.connection_id;
-    let removed = state.app.storage.remove_connection_for_mcp(&connection_id).await.map_err(AppError::from)?;
-    if removed {
-        state.app.configs.write().await.remove(&connection_id);
-        state.app.session_credentials.clear_connection(&connection_id);
-        state.app.remove_connection_pools_detached(&connection_id).await;
-        state.app.nacos_registry.drop_connection(&connection_id).await;
-        #[cfg(feature = "mq-admin")]
-        state.app.mq_registry.drop_connection(&connection_id).await;
-    }
-    Ok(Json(removed))
+    let permit = super::pl_debug::claim_mutation(
+        &state,
+        &headers,
+        dbx_core::query::pl_debug::PlDebugMutationScope::Connections(vec![connection_id.clone()]),
+    )
+    .await?;
+    permit
+        .after_debug_cleanup_with_error(async {
+            let removed = state.app.storage.remove_connection_for_mcp(&connection_id).await.map_err(AppError::from)?;
+            if removed {
+                state.app.configs.write().await.remove(&connection_id);
+                state.app.session_credentials.clear_connection(&connection_id);
+                state.app.remove_connection_pools_detached_checked(&connection_id).await.map_err(AppError::from)?;
+                state.app.nacos_registry.drop_connection(&connection_id).await;
+                #[cfg(feature = "mq-admin")]
+                state.app.mq_registry.drop_connection(&connection_id).await;
+            }
+            Ok(Json(removed))
+        })
+        .await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadConnectionsQuery {
+    legacy_sidebar_show_user_admin: Option<bool>,
 }
 
 pub async fn load_connections(
     State(state): State<Arc<WebState>>,
-    _headers: HeaderMap,
-) -> Result<Json<Vec<ConnectionConfig>>, AppError> {
-    let configs = state.app.storage.load_connections().await.map_err(AppError::from)?;
-    let sync = sync_connection_configs(&state, &configs).await;
-    remove_connection_pools_for_connection_ids(&state, &sync.connection_pool_ids_to_drop).await;
-    drop_nacos_adapters_for_connection_ids(&state, &sync.nacos_adapter_ids_to_drop).await;
-    drop_mq_adapters_for_connection_ids(&state, &sync.mq_adapter_ids_to_drop).await;
-    Ok(Json(configs.into_iter().map(|config| state.connection_response(config)).collect()))
+    headers: HeaderMap,
+    Query(query): Query<LoadConnectionsQuery>,
+) -> Result<Json<Vec<ConnectionResponse>>, AppError> {
+    if let Some(visible) = query.legacy_sidebar_show_user_admin {
+        state.app.storage.migrate_sidebar_user_admin_visibility(visible).await?;
+    }
+    for _ in 0..3 {
+        let allowed = {
+            let current = state.app.configs.read().await;
+            let configs = state.app.storage.load_connections().await?;
+            plan_connection_config_sync(&current, ConnectionConfigSyncInput::Snapshot(&configs)).protected_mutation_ids
+        };
+        let permit = super::pl_debug::claim_mutation(
+            &state,
+            &headers,
+            dbx_core::query::pl_debug::PlDebugMutationScope::Connections(allowed.clone()),
+        )
+        .await?;
+        let attempt = permit
+            .after_debug_cleanup(async {
+                let mut current = state.app.configs.write().await;
+                let configs = state.app.storage.load_connections().await?;
+                let plan = plan_connection_config_sync(&current, ConnectionConfigSyncInput::Snapshot(&configs));
+                if !plan.protected_mutation_ids.iter().all(|id| allowed.contains(id)) {
+                    return Ok(ConnectionConfigSyncAttempt::NeedsReplan);
+                }
+                apply_connection_config_sync(&state, &mut current, &plan);
+                drop(current);
+                remove_connection_pools_for_connection_ids(&state, &plan.connection_pool_ids_to_drop).await?;
+                drop_nacos_adapters_for_connection_ids(&state, &plan.nacos_adapter_ids_to_drop).await;
+                drop_mq_adapters_for_connection_ids(&state, &plan.mq_adapter_ids_to_drop).await;
+                Ok(ConnectionConfigSyncAttempt::Applied((plan, configs)))
+            })
+            .await?;
+        if let ConnectionConfigSyncAttempt::Applied((_, configs)) = attempt {
+            return Ok(Json(configs.into_iter().map(|config| state.connection_response(config)).collect()));
+        }
+    }
+    Err(AppError::conflict("Connection configuration changed while loading; reload before trying again"))
 }
 
 struct ConnectionConfigSync {
+    config_upserts: Vec<ConnectionConfig>,
+    config_removals: Vec<String>,
+    credential_ids_to_clear: Vec<String>,
+    protected_mutation_ids: Vec<String>,
     nacos_adapter_ids_to_drop: Vec<String>,
     mq_adapter_ids_to_drop: Vec<String>,
     connection_pool_ids_to_drop: Vec<String>,
 }
 
-async fn sync_connection_configs(state: &WebState, configs: &[ConnectionConfig]) -> ConnectionConfigSync {
-    let saved_ids: HashSet<&str> = configs.iter().map(|config| config.id.as_str()).collect();
+#[derive(Clone, Copy)]
+enum ConnectionConfigSyncInput<'a> {
+    Delta(&'a [ConnectionConfig], &'a [String]),
+    Snapshot(&'a [ConnectionConfig]),
+}
+
+enum ConnectionConfigSyncAttempt<T> {
+    Applied(T),
+    NeedsReplan,
+}
+
+fn plan_connection_config_sync(
+    runtime_configs: &HashMap<String, ConnectionConfig>,
+    input: ConnectionConfigSyncInput<'_>,
+) -> ConnectionConfigSync {
+    let configs = match input {
+        ConnectionConfigSyncInput::Delta(configs, _) | ConnectionConfigSyncInput::Snapshot(configs) => configs,
+    };
+    let upserts = configs
+        .iter()
+        .map(|config| {
+            let (config, _) = prepare_runtime_config(config.canonicalized());
+            (config.id.clone(), config)
+        })
+        .collect::<HashMap<_, _>>();
+    let removals = match input {
+        ConnectionConfigSyncInput::Delta(_, ids) => {
+            ids.iter().filter(|id| !upserts.contains_key(*id)).cloned().collect::<HashSet<_>>()
+        }
+        ConnectionConfigSyncInput::Snapshot(_) => runtime_configs
+            .iter()
+            .filter(|(id, config)| !upserts.contains_key(*id) && !should_retain_runtime_config(id, config))
+            .map(|(id, _)| id.clone())
+            .collect(),
+    };
+    let mut credential_ids_to_clear = removals.clone();
+    let mut protected_mutation_ids = removals.clone();
+    if let ConnectionConfigSyncInput::Delta(_, ids) = input {
+        protected_mutation_ids.extend(ids.iter().cloned());
+    }
     let mut nacos_adapter_ids_to_drop = HashSet::new();
     let mut mq_adapter_ids_to_drop = HashSet::new();
-    let mut connection_pool_ids_to_drop = HashSet::new();
-    let mut runtime_configs = state.app.configs.write().await;
-    runtime_configs.retain(|id, existing| {
-        if saved_ids.contains(id.as_str()) || should_retain_runtime_config(id, existing) {
-            true
-        } else {
-            connection_pool_ids_to_drop.insert(id.clone());
-            // 连接已被全局删除：清除所有 Web owner 的临时凭据与池 owner。
-            state.app.session_credentials.clear_connection(id);
+    let mut connection_pool_ids_to_drop = removals.clone();
+    for id in &removals {
+        if let Some(existing) = runtime_configs.get(id) {
             if existing.db_type == dbx_core::models::connection::DatabaseType::Nacos {
                 nacos_adapter_ids_to_drop.insert(id.clone());
             }
             if existing.db_type == dbx_core::models::connection::DatabaseType::MessageQueue {
                 mq_adapter_ids_to_drop.insert(id.clone());
             }
-            false
         }
-    });
-    for config in configs {
+    }
+    for config in upserts.values() {
         if config.db_type == dbx_core::models::connection::DatabaseType::Nacos {
             nacos_adapter_ids_to_drop.insert(config.id.clone());
         }
         if config.db_type == dbx_core::models::connection::DatabaseType::MessageQueue {
             mq_adapter_ids_to_drop.insert(config.id.clone());
         }
-        if let Some(previous) = runtime_configs.insert(config.id.clone(), config.clone()) {
+        if let Some(previous) = runtime_configs.get(&config.id) {
             if previous.db_type == dbx_core::models::connection::DatabaseType::Nacos {
                 nacos_adapter_ids_to_drop.insert(config.id.clone());
             }
             if previous.db_type == dbx_core::models::connection::DatabaseType::MessageQueue {
                 mq_adapter_ids_to_drop.insert(config.id.clone());
             }
-            if !connection_configs_session_credentials_compatible(&previous, config) {
-                // 全局端点或认证身份变化时清除所有 owner 的旧凭据；显示范围等
-                // 本地设置不改变凭据归属，必须保留各 owner 的 no-save 密码。
-                state.app.session_credentials.clear_connection(&config.id);
+            if !connection_configs_session_credentials_compatible(previous, config) {
+                credential_ids_to_clear.insert(config.id.clone());
             }
-            // 仅在真实连接参数变化时销毁池；save_password=false 连接因持久化
-            // 空密码与运行态密码产生的差异被忽略（见 connection_configs_pool_equivalent）。
-            if !connection_configs_pool_equivalent(&previous, config) {
+            if !connection_configs_pool_equivalent(previous, config) {
                 connection_pool_ids_to_drop.insert(config.id.clone());
             }
+        } else {
+            protected_mutation_ids.insert(config.id.clone());
         }
     }
+    protected_mutation_ids.extend(credential_ids_to_clear.iter().cloned());
+    protected_mutation_ids.extend(connection_pool_ids_to_drop.iter().cloned());
+    protected_mutation_ids.extend(nacos_adapter_ids_to_drop.iter().cloned());
+    protected_mutation_ids.extend(mq_adapter_ids_to_drop.iter().cloned());
     ConnectionConfigSync {
+        config_upserts: upserts.into_values().collect(),
+        config_removals: removals.into_iter().collect(),
+        credential_ids_to_clear: credential_ids_to_clear.into_iter().collect(),
+        protected_mutation_ids: protected_mutation_ids.into_iter().collect(),
         nacos_adapter_ids_to_drop: nacos_adapter_ids_to_drop.into_iter().collect(),
         mq_adapter_ids_to_drop: mq_adapter_ids_to_drop.into_iter().collect(),
         connection_pool_ids_to_drop: connection_pool_ids_to_drop.into_iter().collect(),
     }
+}
+
+fn apply_connection_config_sync(
+    state: &WebState,
+    runtime_configs: &mut HashMap<String, ConnectionConfig>,
+    plan: &ConnectionConfigSync,
+) {
+    for id in &plan.config_removals {
+        runtime_configs.remove(id);
+    }
+    for config in &plan.config_upserts {
+        runtime_configs.insert(config.id.clone(), config.clone());
+    }
+    for id in &plan.credential_ids_to_clear {
+        state.app.session_credentials.clear_connection(id);
+    }
+}
+
+#[cfg(test)]
+async fn sync_connection_configs(state: &WebState, configs: &[ConnectionConfig]) -> ConnectionConfigSync {
+    let mut current = state.app.configs.write().await;
+    let plan = plan_connection_config_sync(&current, ConnectionConfigSyncInput::Snapshot(configs));
+    apply_connection_config_sync(state, &mut current, &plan);
+    plan
 }
 
 async fn drop_nacos_adapters_for_connection_ids(state: &WebState, connection_ids: &[String]) {
@@ -1057,10 +1470,11 @@ async fn drop_mq_adapters_for_connection_ids(state: &WebState, connection_ids: &
 #[cfg(not(feature = "mq-admin"))]
 async fn drop_mq_adapters_for_connection_ids(_state: &WebState, _connection_ids: &[String]) {}
 
-async fn remove_connection_pools_for_connection_ids(state: &WebState, connection_ids: &[String]) {
+async fn remove_connection_pools_for_connection_ids(state: &WebState, connection_ids: &[String]) -> Result<(), String> {
     for connection_id in connection_ids {
-        state.app.remove_connection_pools_detached(connection_id).await;
+        state.app.remove_connection_pools_detached_checked(connection_id).await?;
     }
+    Ok(())
 }
 
 // ── Salesforce OAuth ──────────────────────────────────────────────
@@ -1149,13 +1563,13 @@ mod tests {
     use super::{
         apply_mongo_legacy_driver_profile, connect_db, connection_final_proxy_port, disconnect_db, load_connections,
         mark_mongo_legacy_driver, mcp_add_connection, mcp_duplicate_connection, mcp_remove_connection,
-        run_temporary_connection_test, save_connection_database_info, save_connections, sync_connection_configs,
-        test_connection, test_connection_with_info, ConnectRequest, DisconnectRequest, McpAddConnectionRequest,
-        McpDuplicateConnectionRequest, McpRemoveConnectionRequest, SaveConnectionDatabaseInfoRequest,
-        SaveConnectionsRequest,
+        mcp_update_connection, run_temporary_connection_test, save_connection_database_info, save_connections,
+        sync_connection_configs, test_connection, test_connection_with_info, ConnectRequest, DisconnectRequest,
+        McpAddConnectionRequest, McpDuplicateConnectionRequest, McpRemoveConnectionRequest,
+        SaveConnectionDatabaseInfoRequest, SaveConnectionsRequest,
     };
     use crate::state::WebState;
-    use axum::extract::State;
+    use axum::extract::{Query, State};
     use axum::http::HeaderMap;
     use axum::Json;
     use dbx_core::connection::{AppState, PoolKind};
@@ -1212,12 +1626,16 @@ mod tests {
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: dbx_core::models::connection::default_connect_timeout_secs(),
             query_timeout_secs: dbx_core::models::connection::default_query_timeout_secs(),
+
+            write_timeout_secs: 0,
             idle_timeout_secs: dbx_core::models::connection::default_idle_timeout_secs(),
             manual_transaction_timeout_secs: dbx_core::models::connection::default_manual_transaction_timeout_secs(),
             idle_disconnect_secs: dbx_core::models::connection::default_idle_disconnect_secs(),
@@ -1258,6 +1676,7 @@ mod tests {
             is_production: false,
             production_databases: vec![],
             production_badge_scope: None,
+            watermark: None,
             database_info: None,
         }
     }
@@ -1405,6 +1824,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zookeeper_canceled_temporary_test_releases_routes_and_config() {
+        let (state, _dir) = test_web_state().await;
+        let app = state.app.clone();
+        let mut config = sqlite_config("zk-probe", "");
+        config.db_type = DatabaseType::ZooKeeper;
+        config.connection_string = Some("zk1,zk2".into());
+        config.transport_layers = vec![TransportLayerConfig::Proxy(ProxyTunnelConfig {
+            id: "proxy".into(),
+            name: String::new(),
+            enabled: true,
+            proxy_type: ProxyType::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: String::new(),
+            password: String::new(),
+            test_target: None,
+            profile_id: String::new(),
+        })];
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let scoped_app = app.clone();
+            super::with_temporary_connection_config(&app, config, move |id, config| async move {
+                let attempt = scoped_app.connection_endpoint_attempt(&id, &config).await?;
+                let routes = attempt.endpoint?.zookeeper_endpoint_routes.unwrap();
+                ready_tx.send((id, routes)).unwrap();
+                std::future::pending::<Result<(), String>>().await
+            })
+            .await
+        });
+        let (id, routes) = ready_rx.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let removed = !state.app.configs.read().await.contains_key(&id);
+                let mut all_closed = true;
+                for address in routes.values() {
+                    all_closed &= tokio::net::TcpStream::connect(address).await.is_err();
+                }
+                if removed && all_closed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn temporary_plugin_probe_preserves_no_save_password_for_password_binding() {
         let (state, _dir) = test_web_state().await;
         let mut config = plugin_config("plugin-probe-password");
@@ -1521,6 +1990,231 @@ mod tests {
         assert_eq!(error.message, "Plugin connection is missing plugin_id");
         assert!(state.app.with_connection_pools(|pools| !pools.contains_key("plugin-connect")).await);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_reconnect_ignores_late_disconnect_from_old_pool() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (state, dir) = test_web_state().await;
+        let plugin_dir = dir.join("plugins/sample.reconnect");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::json!({
+                "manifest_version": 1,
+                "id": "sample.reconnect",
+                "name": "Reconnect test",
+                "version": "1.0.0",
+                "publisher": "sample",
+                "engines": { "dbx": ">=0.1.0", "host_api": "^1.0" },
+                "entrypoints": { "backend": {
+                    "protocol_versions": [1],
+                    "transport": "stdio-jsonl",
+                    "executable": "plugin.sh"
+                } },
+                "contributions": [{
+                    "type": "connection-provider",
+                    "id": "sample.connection",
+                    "database_type": "sample",
+                    "capabilities": ["connect", "disconnect"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = plugin_dir.join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+IFS= read -r initialize
+initialize_id=$(printf '%s' "$initialize" | sed -E 's/.*"id":([0-9]+).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"capabilities":["connections"],"plugin":{"id":"sample.reconnect","version":"1.0.0"}}}\n' "$initialize_id"
+while IFS= read -r request; do
+  request_id=$(printf '%s' "$request" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  method=$(printf '%s' "$request" | sed -E 's/.*"method":"([^"]+)".*/\1/')
+  printf '%s\n' "$method" >> "$(dirname "$0")/events.log"
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"success":true}}\n' "$request_id"
+done
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut config = plugin_config("plugin-reconnect");
+        config.host = "127.0.0.1".to_string();
+        config.plugin_id = Some("sample.reconnect".to_string());
+        config.plugin_connection_provider = Some("sample.connection".to_string());
+        config.plugin_connection_type = Some("sample".to_string());
+
+        let request = || ConnectRequest { config: config.clone(), client_attempt: None };
+        let _ = connect_db(State(state.clone()), HeaderMap::new(), Json(request())).await.unwrap();
+        let old_handle = match state.app.pool_handle(&config.id).await.unwrap() {
+            PoolKind::PluginConnection(handle) => handle,
+            _ => panic!("expected a plugin pool"),
+        };
+        let _ = connect_db(State(state.clone()), HeaderMap::new(), Json(request())).await.unwrap();
+        old_handle.disconnect().await.unwrap();
+        let events = std::fs::read_to_string(plugin_dir.join("events.log")).unwrap();
+        assert_eq!(events.lines().collect::<Vec<_>>(), ["connection/connect", "connection/connect"]);
+
+        let _ = disconnect_db(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(DisconnectRequest { connection_id: config.id.clone(), client_attempt: None }),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let events = std::fs::read_to_string(plugin_dir.join("events.log")).unwrap();
+                if events.lines().count() == 3 {
+                    assert_eq!(events.lines().last(), Some("connection/disconnect"));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("explicit disconnect should reach the sidecar");
+        drop(old_handle);
+        state.app.plugin_host.stop("sample.reconnect").await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_disconnect_waits_for_the_in_flight_request_before_reconnect() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (state, dir) = test_web_state().await;
+        let plugin_dir = dir.join("plugins/sample.reconnect.race");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::json!({
+                "manifest_version": 1,
+                "id": "sample.reconnect.race",
+                "name": "Reconnect race test",
+                "version": "1.0.0",
+                "publisher": "sample",
+                "engines": { "dbx": ">=0.1.0", "host_api": "^1.0" },
+                "entrypoints": { "backend": {
+                    "protocol_versions": [1],
+                    "transport": "stdio-jsonl",
+                    "executable": "plugin.sh"
+                } },
+                "contributions": [{
+                    "type": "connection-provider",
+                    "id": "sample.connection",
+                    "database_type": "sample",
+                    "capabilities": ["connect", "disconnect"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The disconnect handler runs concurrently and completes only after a
+        // delay, removing the registration marker as its side effect: exactly
+        // the late write a reconnect must not be scheduled under.
+        let script = plugin_dir.join("plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+IFS= read -r initialize
+initialize_id=$(printf '%s' "$initialize" | sed -E 's/.*"id":([0-9]+).*/\1/')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"capabilities":["connections"],"plugin":{"id":"sample.reconnect.race","version":"1.0.0"}}}\n' "$initialize_id"
+while IFS= read -r request; do
+  request_id=$(printf '%s' "$request" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  method=$(printf '%s' "$request" | sed -E 's/.*"method":"([^"]+)".*/\1/')
+  printf '%s\n' "$method" >> "$(dirname "$0")/events.log"
+  if [ "$method" = "connection/disconnect" ]; then
+    (
+      sleep 1
+      rm -f "$(dirname "$0")/registration"
+      touch "$(dirname "$0")/disconnect-done"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"success":true}}\n' "$request_id"
+    ) &
+    continue
+  fi
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"success":true}}\n' "$request_id"
+  if [ "$method" = "connection/connect" ]; then
+    touch "$(dirname "$0")/registration"
+  fi
+done
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut config = plugin_config("plugin-reconnect-race");
+        config.host = "127.0.0.1".to_string();
+        config.plugin_id = Some("sample.reconnect.race".to_string());
+        config.plugin_connection_provider = Some("sample.connection".to_string());
+        config.plugin_connection_type = Some("sample".to_string());
+
+        let request = || ConnectRequest { config: config.clone(), client_attempt: None };
+        let _ = connect_db(State(state.clone()), HeaderMap::new(), Json(request())).await.unwrap();
+        let old_handle = match state.app.pool_handle(&config.id).await.unwrap() {
+            PoolKind::PluginConnection(handle) => handle,
+            _ => panic!("expected a plugin pool"),
+        };
+
+        // The pool-close path abandons a disconnect after 3 seconds while the
+        // plugin keeps executing it; a reconnect must wait for that request to
+        // settle instead of re-registering underneath it.
+        let abandoned = tokio::time::timeout(std::time::Duration::from_millis(300), old_handle.disconnect()).await;
+        assert!(abandoned.is_err(), "the disconnect must still be in flight when the caller gives up");
+
+        let _ = connect_db(State(state.clone()), HeaderMap::new(), Json(request())).await.unwrap();
+        // Wait until the stale handler has actually finished before judging:
+        // `disconnect-done` proves the late disconnect already ran.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if plugin_dir.join("disconnect-done").is_file() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the abandoned disconnect should eventually complete in the plugin");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let events = std::fs::read_to_string(plugin_dir.join("events.log")).unwrap_or_default();
+                if events.lines().count() == 3 && plugin_dir.join("registration").is_file() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the reconnect should re-register after the abandoned disconnect settled");
+
+        let events = std::fs::read_to_string(plugin_dir.join("events.log")).unwrap();
+        assert_eq!(
+            events.lines().collect::<Vec<_>>(),
+            ["connection/connect", "connection/disconnect", "connection/connect"],
+            "the reconnect must reach the plugin only after the abandoned disconnect settled"
+        );
+        assert!(
+            plugin_dir.join("registration").is_file(),
+            "the late disconnect must not remove the refreshed registration"
+        );
+
+        // The abandoned handle is spent: a retry must not reach the plugin again.
+        old_handle.disconnect().await.unwrap();
+        let events = std::fs::read_to_string(plugin_dir.join("events.log")).unwrap();
+        assert_eq!(events.lines().count(), 3);
+
+        drop(old_handle);
+        state.app.plugin_host.stop("sample.reconnect.race").await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1791,8 +2485,12 @@ mod tests {
         existing.host = dir.join("after.db").to_string_lossy().into_owned();
         state.app.storage.save_connections(std::slice::from_ref(&existing)).await.unwrap();
         let added = sqlite_config("added", &dir.join("added.db").to_string_lossy());
-        let result =
-            mcp_add_connection(State(state.clone()), Json(McpAddConnectionRequest { config: added.clone() })).await;
+        let result = mcp_add_connection(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(McpAddConnectionRequest { config: added.clone() }),
+        )
+        .await;
         assert!(result.is_ok());
 
         let persisted = state.app.storage.load_connections().await.unwrap();
@@ -1820,6 +2518,7 @@ mod tests {
             .unwrap();
         let copied = mcp_duplicate_connection(
             State(state.clone()),
+            HeaderMap::new(),
             Json(McpDuplicateConnectionRequest {
                 source_id: existing.id.clone(),
                 copy_id: "copy".to_string(),
@@ -1829,14 +2528,14 @@ mod tests {
         .await
         .unwrap_or_else(|error| panic!("{}", error.message))
         .0;
-        assert_eq!(state.app.configs.read().await.get(&copied.id), Some(&copied));
+        assert_eq!(state.app.configs.read().await.get(&copied.config.id), Some(&copied.config));
         let persisted = state.app.storage.load_connections().await.unwrap();
         assert_eq!(persisted.iter().find(|config| config.id == existing.id).unwrap().host, existing.host);
         assert!(persisted.iter().any(|config| config.id == added.id));
         let layout = state.app.storage.load_sidebar_layout().await.unwrap().unwrap();
         assert_eq!(layout["concurrentField"], "keep");
         assert_eq!(layout["order"][0]["children"][0]["id"], existing.id);
-        assert_eq!(layout["order"][0]["children"][1]["id"], copied.id);
+        assert_eq!(layout["order"][0]["children"][1]["id"], copied.config.id);
         assert_eq!(layout["order"][1]["id"], added.id);
 
         let _ = std::fs::remove_dir_all(dir);
@@ -1892,11 +2591,260 @@ mod tests {
             .unwrap();
         let read_only_error = mcp_add_connection(
             State(state.clone()),
+            HeaderMap::new(),
             Json(McpAddConnectionRequest { config: sqlite_config("new", &dir.join("new.db").to_string_lossy()) }),
         )
         .await
         .unwrap_err();
         assert!(read_only_error.message.starts_with("MCP_READ_ONLY:"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_update_connection_updates_single_and_batch_invalidates_pool_and_redacts_secrets() {
+        let (state, dir) = test_web_state().await;
+        let mut pg_primary: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "pg-primary",
+            "name": "PG Primary",
+            "db_type": "postgres",
+            "host": "10.0.0.12",
+            "port": 5432,
+            "username": "old_pg",
+            "password": "old-pg-password",
+            "database": "app",
+            "save_password": true
+        }))
+        .unwrap();
+        let jdbc_same_host: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "jdbc-same-host",
+            "name": "JDBC Same Host",
+            "db_type": "jdbc",
+            "host": "",
+            "port": 0,
+            "username": "old_jdbc",
+            "password": "old-jdbc-password",
+            "connection_string": "jdbc:postgresql://10.0.0.12:5432/app",
+            "jdbc_driver_class": "org.postgresql.Driver",
+            "jdbc_driver_paths": ["/drivers/postgresql.jar"],
+            "save_password": true
+        }))
+        .unwrap();
+        let out_of_scope: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "pg-restricted",
+            "name": "PG Restricted",
+            "db_type": "postgres",
+            "host": "10.0.0.12",
+            "port": 5432,
+            "username": "keep_user",
+            "password": "keep-password",
+            "save_password": true
+        }))
+        .unwrap();
+        let mut concurrent = sqlite_config("concurrent", &dir.join("before.db").to_string_lossy());
+        state
+            .app
+            .storage
+            .save_connections(&[pg_primary.clone(), jdbc_same_host.clone(), out_of_scope.clone(), concurrent.clone()])
+            .await
+            .unwrap();
+        state
+            .app
+            .storage
+            .save_mcp_global_policy(&McpGlobalPolicy {
+                read_only: false,
+                allowed_connection_ids: Some(vec![
+                    pg_primary.id.clone(),
+                    jdbc_same_host.id.clone(),
+                    concurrent.id.clone(),
+                ]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Populate runtime configs, a cached pool handle, and a session credential for pg-primary.
+        state.app.configs.write().await.insert(pg_primary.id.clone(), pg_primary.clone());
+        state
+            .app
+            .update_connection_pools(|connections| {
+                connections.insert(pg_primary.id.clone(), PoolKind::MessageQueue);
+            })
+            .await;
+        let _ = state.app.session_credentials.set("", &pg_primary.id, "ephemeral-secret");
+
+        // Simulate a concurrent edit to an unrelated connection before MCP updates credentials.
+        concurrent.host = dir.join("after.db").to_string_lossy().into_owned();
+        state.app.storage.save_connections(std::slice::from_ref(&concurrent)).await.unwrap();
+
+        // Batch update by host + port=5432.
+        let batch_secret = "rotated-web-secret-98765";
+        let Json(batch_result) = mcp_update_connection(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::Host {
+                    host: "10.0.0.12".to_string(),
+                    port: Some(5432),
+                    db_type: None,
+                },
+                username: Some("rotated_user".to_string()),
+                password: Some(batch_secret.to_string()),
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+
+        let response_json = serde_json::to_string(&batch_result).unwrap();
+        assert!(!response_json.contains(batch_secret), "HTTP response must never echo raw password");
+        let updated_ids: Vec<&str> = batch_result.updated.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(updated_ids, vec!["pg-primary", "jdbc-same-host"]);
+
+        // Pool and session credentials were invalidated, runtime configs were refreshed.
+        assert!(state.app.pool_handle(&pg_primary.id).await.is_none());
+        assert!(state.app.session_credentials.get("", &pg_primary.id).is_none());
+        assert_eq!(state.app.configs.read().await[&pg_primary.id].username, "rotated_user");
+        assert_eq!(state.app.configs.read().await[&pg_primary.id].password, batch_secret);
+
+        // Concurrent unrelated edit, JDBC metadata, and out-of-scope connection were preserved.
+        let persisted = state.app.storage.load_connections().await.unwrap();
+        assert_eq!(persisted.iter().find(|c| c.id == concurrent.id).unwrap().host, concurrent.host);
+        let saved_jdbc = persisted.iter().find(|c| c.id == jdbc_same_host.id).unwrap();
+        assert_eq!(saved_jdbc.username, "rotated_user");
+        assert_eq!(saved_jdbc.password, batch_secret);
+        assert_eq!(saved_jdbc.connection_string.as_deref(), Some("jdbc:postgresql://10.0.0.12:5432/app"));
+        assert_eq!(saved_jdbc.jdbc_driver_paths, vec!["/drivers/postgresql.jar"]);
+        let saved_restricted = persisted.iter().find(|c| c.id == out_of_scope.id).unwrap();
+        assert_eq!(saved_restricted.username, "keep_user");
+        assert_eq!(saved_restricted.password, "keep-password");
+
+        // Single-ID update on out-of-scope connection fails in transaction.
+        let scope_err = mcp_update_connection(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::ConnectionId {
+                    connection_id: out_of_scope.id.clone(),
+                },
+                username: None,
+                password: Some("blocked".to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(scope_err.message.starts_with("CONNECTION_OUT_OF_SCOPE:"), "{}", scope_err.message);
+
+        // Read-only policy rechecked inside transaction blocks updates.
+        state
+            .app
+            .storage
+            .save_mcp_global_policy(&McpGlobalPolicy { read_only: true, ..Default::default() })
+            .await
+            .unwrap();
+        pg_primary.username = "rotated_user".to_string();
+        let ro_err = mcp_update_connection(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::ConnectionId {
+                    connection_id: pg_primary.id.clone(),
+                },
+                username: Some("should-fail".to_string()),
+                password: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(ro_err.message.starts_with("MCP_READ_ONLY:"), "{}", ro_err.message);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_update_connection_rejects_empty_credentials_and_read_only_connection_access() {
+        let (state, dir) = test_web_state().await;
+        let conn: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "web-ro-check",
+            "name": "Web ReadOnly Check",
+            "db_type": "postgres",
+            "host": "10.0.0.55",
+            "port": 5432,
+            "username": "orig_user",
+            "password": "orig-secret-must-stay",
+            "save_password": true
+        }))
+        .unwrap();
+        state.app.storage.save_connections(std::slice::from_ref(&conn)).await.unwrap();
+        state
+            .app
+            .storage
+            .save_mcp_global_policy(&McpGlobalPolicy { read_only: false, ..Default::default() })
+            .await
+            .unwrap();
+
+        // Empty password (single and batch) and empty username must fail with INVALID_ARGUMENTS without wiping secrets.
+        for bad_update in [
+            dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::ConnectionId {
+                    connection_id: conn.id.clone(),
+                },
+                username: None,
+                password: Some(String::new()),
+            },
+            dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::Host {
+                    host: "10.0.0.55".to_string(),
+                    port: Some(5432),
+                    db_type: None,
+                },
+                username: None,
+                password: Some(String::new()),
+            },
+            dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::ConnectionId {
+                    connection_id: conn.id.clone(),
+                },
+                username: Some("  ".to_string()),
+                password: None,
+            },
+        ] {
+            let err =
+                mcp_update_connection(State(state.clone()), HeaderMap::new(), Json(bad_update)).await.unwrap_err();
+            assert!(err.message.starts_with("INVALID_ARGUMENTS:"), "{}", err.message);
+        }
+
+        // Per-connection access=Read must be rejected with MCP_READ_ONLY.
+        let mut v2 = dbx_core::mcp_access::McpAccessPolicy {
+            default_access: dbx_core::mcp_access::McpAccessLevel::Write,
+            visibility: dbx_core::mcp_access::McpVisibilityMode::All,
+            ..Default::default()
+        };
+        v2.rules.insert(
+            dbx_core::mcp_access::McpRuleTarget::Connection { id: conn.id.clone() },
+            dbx_core::mcp_access::McpAccessRule {
+                access: Some(dbx_core::mcp_access::McpAccessLevel::Read),
+                ..Default::default()
+            },
+        );
+        state.app.storage.save_mcp_access_policy(&v2).await.unwrap();
+        let ro_err = mcp_update_connection(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(dbx_core::storage::McpConnectionCredentialUpdate {
+                target: dbx_core::storage::McpConnectionCredentialTarget::ConnectionId {
+                    connection_id: conn.id.clone(),
+                },
+                username: Some("blocked_user".to_string()),
+                password: Some("blocked-secret".to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(ro_err.message.starts_with("MCP_READ_ONLY:"), "{}", ro_err.message);
+
+        let persisted = state.app.storage.load_connections().await.unwrap();
+        assert_eq!(persisted[0].username, "orig_user");
+        assert_eq!(persisted[0].password, "orig-secret-must-stay");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2013,10 +2961,10 @@ mod tests {
         headers
     }
 
-    /// 回归：Web connect_db 不得把明文 no-save 密码写入全局 AppState.configs，
-    /// 且凭据严格按登录会话隔离——会话 B 无法复用/重建出会话 A 的密码。
+    /// Encrypted SQLite must scope no-save credentials when supported; the fast
+    /// bundled lane must reject encryption without retaining the attempted secret.
     #[tokio::test]
-    async fn connect_db_sanitizes_global_config_and_scopes_password_by_session() {
+    async fn connect_db_scopes_password_by_session_or_rejects_unavailable_sqlite_encryption() {
         let (state, dir) = test_web_state().await;
         let db_path = dir.join("a.db").to_string_lossy().to_string();
         std::fs::File::create(&db_path).unwrap();
@@ -2042,8 +2990,59 @@ mod tests {
             .await
         })
         .await;
+        // Another workspace member may enable encryption on dbx-core even when
+        // this crate's feature is off. In that case retain the positive checks.
+        // Explicit SQLCipher builds always require success; never swallow their errors.
+        #[cfg(not(feature = "sqlite-sqlcipher"))]
+        if let Err(error) = &result {
+            assert_eq!(
+                error.message,
+                "Encrypted SQLite support is not compiled in this build. Rebuild with the sqlite-sqlcipher or sqlite-multiple-ciphers feature."
+            );
+            assert!(state.app.pool_handle("conn-a").await.is_none());
+            assert!(!state.app.session_credentials.has("token-a", "conn-a"));
+            assert!(!state.app.session_credentials.has("token-b", "conn-a"));
+            if let Some(stored) = state.app.configs.read().await.get("conn-a") {
+                assert!(stored.password.is_empty());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
         assert!(result.is_ok(), "{result:?}");
 
+        assert_session_password_is_scoped(&state).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Saving no-save credentials requires no encrypted driver. Keep the positive
+    /// owner-isolation contract covered even in the bundled SQLite fast lane.
+    #[tokio::test]
+    async fn save_connections_sanitizes_global_config_and_scopes_password_by_session() {
+        let (state, dir) = test_web_state().await;
+        let mut config = sqlite_config("conn-a", &dir.join("a.db").to_string_lossy());
+        config.db_type = DatabaseType::Postgres;
+        config.host = "127.0.0.1".to_string();
+        config.port = 5432;
+        config.save_password = false;
+        config.password = "hunter2".to_string();
+
+        let _ = save_connections(
+            State(state.clone()),
+            cookie_headers("token-a"),
+            Json(SaveConnectionsRequest { configs: vec![config], removed_ids: Vec::new() }),
+        )
+        .await
+        .unwrap();
+
+        assert_session_password_is_scoped(&state).await;
+        let persisted = state.app.storage.load_connections().await.unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "conn-a");
+        assert!(persisted[0].password.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn assert_session_password_is_scoped(state: &Arc<WebState>) {
         // 全局运行态配置不含明文密码（泄露面消除）。
         let stored = state.app.configs.read().await.get("conn-a").cloned().unwrap();
         assert_eq!(stored.password, "");
@@ -2065,8 +3064,6 @@ mod tests {
             assert_eq!(db_config.password, "");
         })
         .await;
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2145,6 +3142,7 @@ mod tests {
     async fn connection_final_proxy_port_sanitizes_no_save_passwords() {
         let (state, dir) = test_web_state().await;
         let mut config = sqlite_config("conn-a", "127.0.0.1");
+        config.db_type = DatabaseType::Mysql;
         config.port = 3306;
         config.save_password = false;
         config.password = "session-secret".to_string();
@@ -2208,6 +3206,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_connections_migrates_visibility_only_for_an_explicit_client() {
+        let (state, dir) = test_web_state().await;
+        let mut config = sqlite_config("visibility", &dir.join("visibility.db").to_string_lossy());
+        config.show_user_admin = None;
+        state.app.storage.save_connections(&[config.clone()]).await.unwrap();
+        let _ = load_connections(State(state.clone()), HeaderMap::new(), Query(super::LoadConnectionsQuery::default()))
+            .await
+            .unwrap();
+        assert_eq!(state.app.storage.load_connections().await.unwrap()[0].show_user_admin, None);
+        let _ = load_connections(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(super::LoadConnectionsQuery { legacy_sidebar_show_user_admin: Some(false) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.app.storage.load_connections().await.unwrap()[0].show_user_admin, Some(false));
+        config.show_user_admin = Some(true);
+        state.app.storage.save_connections(&[config]).await.unwrap();
+        let _ = load_connections(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(super::LoadConnectionsQuery { legacy_sidebar_show_user_admin: Some(false) }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.app.storage.load_connections().await.unwrap()[0].show_user_admin, Some(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn load_connections_drops_cached_pool_for_updated_config() {
         let (state, dir) = test_web_state().await;
         let initial = mq_config("mq-conn", "http://127.0.0.1:8080");
@@ -2221,7 +3250,9 @@ mod tests {
             })
             .await;
 
-        let result = load_connections(State(state.clone()), HeaderMap::new()).await;
+        let result =
+            load_connections(State(state.clone()), HeaderMap::new(), Query(super::LoadConnectionsQuery::default()))
+                .await;
         assert!(result.is_ok());
 
         let configs = state.app.configs.read().await;
@@ -2353,11 +3384,14 @@ mod tests {
         let mut recreated = sqlite_config("conn-a", &dir.join("new.db").to_string_lossy());
         recreated.save_password = false;
 
-        let reused =
-            mcp_add_connection(State(state.clone()), Json(McpAddConnectionRequest { config: recreated.clone() }))
-                .await
-                .unwrap_or_else(|error| panic!("{}", error.message));
-        assert_eq!(reused.0.host, recreated.host);
+        let reused = mcp_add_connection(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(McpAddConnectionRequest { config: recreated.clone() }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(reused.0.config.host, recreated.host);
         assert!(!state.app.session_credentials.has("token-a", "conn-a"));
         assert!(!state.app.session_credentials.has("token-b", "conn-a"));
         assert!(!state.app.session_credentials.has_pool_owner("conn-a"));
@@ -2451,6 +3485,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: "conn".to_string(), client_attempt: None }),
         )
         .await;
@@ -2481,6 +3516,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: "conn".to_string(), client_attempt: Some(1) }),
         )
         .await;
@@ -2491,6 +3527,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: "conn".to_string(), client_attempt: Some(2) }),
         )
         .await;
@@ -2522,6 +3559,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: "conn".to_string(), client_attempt: None }),
         )
         .await;
@@ -2549,6 +3587,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: config.id.clone(), client_attempt: None }),
         )
         .await;
@@ -2575,6 +3614,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: draft_id.to_string(), client_attempt: None }),
         )
         .await;
@@ -2617,6 +3657,7 @@ mod tests {
 
         let result = disconnect_db(
             State(state.clone()),
+            HeaderMap::new(),
             Json(DisconnectRequest { connection_id: one_time.id.clone(), client_attempt: None }),
         )
         .await;

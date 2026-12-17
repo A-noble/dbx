@@ -286,6 +286,7 @@ pub async fn begin(
     let id = format!("{PREFIX}{}", uuid::Uuid::new_v4());
     let metadata = SessionMetadata { lifecycle, driver, ends: state.sqlserver_transaction_ends.clone() };
     let session = TransactionSession {
+        mysql_data_charset: None,
         sqlserver: Some(metadata.clone()),
         connection: Arc::new(tokio::sync::Mutex::new(conn)),
         pool_key,
@@ -475,7 +476,12 @@ pub async fn execute(
         Arc::new(registered)
     });
     let token = registered.as_ref().map(|query| query.token()).unwrap_or_default();
-    let timeout = resolve_query_timeout(options.timeout_secs);
+    let timeout =
+        if batches.iter().all(|batch| statement_scope(batch, Some(DatabaseType::SqlServer)) == StatementScope::Read) {
+            resolve_query_timeout(options.timeout_secs)
+        } else {
+            None
+        };
     let agent_transport = matches!(&*conn, TxnConnection::Agent { .. });
     let run = async {
         let mut results = Vec::new();
@@ -950,6 +956,7 @@ for line in sys.stdin:
         state.transaction_sessions.write().await.insert(
             id.clone(),
             TransactionSession {
+                mysql_data_charset: None,
                 sqlserver: Some(SessionMetadata {
                     lifecycle: state.connection_lifecycle_snapshot("mock-sqlserver"),
                     driver: DriverInfo::default(),
@@ -1106,12 +1113,34 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn slow_agent_write_ignores_read_deadline_and_can_commit() {
+        let (state, id, dir) = mock_session(false, false).await;
+        let start = Instant::now();
+        execute(
+            &state,
+            &id,
+            "UPDATE t SET value = 1 /* SLOW */",
+            "db",
+            None,
+            ManualTransactionExecutionOptions { timeout_secs: Some(1), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        finish(&state, &id, true).await.unwrap();
+        let events = events(&dir);
+        assert_eq!(events[0]["params"]["timeoutSecs"], 0);
+        assert_eq!(events[1]["method"], "commit_manual_transaction");
+        assert_eq!(events.len(), 2);
+    }
+
+    #[tokio::test]
     async fn agent_deadline_covers_all_go_batches() {
         let (state, id, dir) = mock_session(false, false).await;
         let error = execute(
             &state,
             &id,
-            "SHORT_SLOW\nGO\nSHORT_SLOW",
+            "SELECT 1 /* SHORT_SLOW */\nGO\nSELECT 2 /* SHORT_SLOW */",
             "db",
             None,
             ManualTransactionExecutionOptions { timeout_secs: Some(1), ..Default::default() },

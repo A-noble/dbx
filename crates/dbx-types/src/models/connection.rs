@@ -64,6 +64,8 @@ pub struct ConnectionIdleClosedEvent {
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseConnectionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product_version: Option<String>,
@@ -104,6 +106,53 @@ impl ConnectionTestResult {
         self.database_info = database_info;
         self
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleConnectVariant {
+    ServiceName,
+    Sid,
+    DescriptorServiceName,
+    DescriptorSid,
+    LegacyServiceName,
+}
+
+impl OracleConnectVariant {
+    pub fn from_config(config: &ConnectionConfig, database: &str) -> Option<Self> {
+        if config.db_type != DatabaseType::Oracle
+            || config.oracle_connection_type.as_deref().is_some_and(|mode| mode.eq_ignore_ascii_case("tns"))
+            || config.connection_string.as_deref().is_some_and(|url| !url.trim().is_empty())
+            || database.trim().is_empty()
+        {
+            return None;
+        }
+        Some(match config.oracle_connection_type.as_deref() {
+            Some("sid") => Self::Sid,
+            Some("descriptor_service_name") => Self::DescriptorServiceName,
+            Some("descriptor_sid") => Self::DescriptorSid,
+            Some("legacy_service_name") => Self::LegacyServiceName,
+            _ => Self::ServiceName,
+        })
+    }
+
+    pub fn as_config_value(self) -> &'static str {
+        match self {
+            Self::ServiceName => "service_name",
+            Self::Sid => "sid",
+            Self::DescriptorServiceName => "descriptor_service_name",
+            Self::DescriptorSid => "descriptor_sid",
+            Self::LegacyServiceName => "legacy_service_name",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionConnectResult {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oracle_connect_variant: Option<OracleConnectVariant>,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +199,26 @@ pub enum ProductionBadgeScope {
     Table,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionWatermarkMode {
+    Auto,
+    Custom,
+    Off,
+}
+
+/// Visual settings for the connection's editor and data grids.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionWatermark {
+    pub mode: ConnectionWatermarkMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
 #[derive(Clone, Serialize, PartialEq)]
 pub struct ConnectionConfig {
     pub id: String,
@@ -183,13 +252,17 @@ pub struct ConnectionConfig {
     /// Frontend navigation preference: exhaust the paginated Tables group when opened.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sidebar_auto_load_all_tables: bool,
-    /// Oracle sidebar preference. Absent means shown; only an explicit opt-out is stored.
+    /// Sidebar preference. Absent means shown; only an explicit opt-out is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_database_links: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_native_jobs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_user_admin: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_databases: Vec<AttachedDatabaseConfig>,
     /// SQL statements executed right after the connection is established
-    /// (DuckDB only for now): INSTALL/LOAD, SET, CREATE SECRET, ATTACH, ...
+    /// (DuckDB and SQL Server): INSTALL/LOAD, SET, CREATE SECRET, ATTACH, ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_script: Option<String>,
     #[serde(default)]
@@ -204,6 +277,13 @@ pub struct ConnectionConfig {
     pub connect_timeout_secs: u64,
     #[serde(default = "default_query_timeout_secs")]
     pub query_timeout_secs: u64,
+    /// Timeout for data-writing statements (INSERT/UPDATE/DELETE/MERGE/COPY).
+    /// `0` (the default) means no limit. When set, the client stops waiting after
+    /// this long but never cancels the server statement: a write that is cut off
+    /// leaves the caller unable to tell whether the rows landed.
+    /// Schema changes (CREATE/ALTER/DROP/TRUNCATE) are never bounded by it.
+    #[serde(default = "default_write_timeout_secs")]
+    pub write_timeout_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     #[serde(default = "default_manual_transaction_timeout_secs")]
@@ -322,6 +402,8 @@ pub struct ConnectionConfig {
     pub production_databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub production_badge_scope: Option<ProductionBadgeScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<ConnectionWatermark>,
     /// Metadata captured from the latest successful connection test for this saved config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_info: Option<DatabaseConnectionInfo>,
@@ -491,6 +573,12 @@ pub struct SshTunnelConfig {
     pub connect_timeout_secs: u64,
     #[serde(default)]
     pub expose_lan: bool,
+    /// Fixed local port for the connection's primary tunnel when this is the
+    /// last transport layer. Unset means a random free port. A shared tunnel
+    /// profile (`profile_id`) supplies its own configuration, so a fixed port
+    /// is not applied to a layer that references one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
     #[serde(default)]
     pub use_ssh_agent: bool,
     /// Custom SSH agent socket path (e.g. `~/.ssh/agent.sock`).
@@ -498,6 +586,10 @@ pub struct SshTunnelConfig {
     /// the `SSH_AUTH_SOCK` environment variable.
     #[serde(default)]
     pub ssh_agent_sock_path: String,
+    /// SHA-256 fingerprint (`SHA256:...`) of the one agent identity to use.
+    /// Empty means every identity the agent reports is tried, in order.
+    #[serde(default)]
+    pub ssh_agent_key_fingerprint: String,
     /// Login method: `"password"`, `"key"`, `"key+password"`, `"agent"`, or `"none"`.
     /// Empty string means an older saved connection predating this field —
     /// the backend falls back to probing key > password > agent based on
@@ -570,11 +662,23 @@ pub struct HttpTunnelConfig {
     pub url: String,
     #[serde(default)]
     pub token: String,
+    #[serde(default)]
+    pub protocol: HttpTunnelProtocol,
     #[serde(default = "default_http_tunnel_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
     /// See [`SshTunnelConfig::profile_id`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpTunnelProtocol {
+    #[default]
+    DbxTcp,
+    NavicatMysql,
+    /// SQLyog `SQLyogTunnel.php` (XML over HTTP, one MySQL connection per request).
+    SqlyogMysql,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -614,6 +718,12 @@ pub const SPANNER_MIN_QUERY_TIMEOUT_SECS: u64 = 120;
 
 pub fn default_query_timeout_secs() -> u64 {
     60
+}
+
+/// Writes are unlimited by default: aborting a write transaction is not a
+/// recovery action, it is an extra failure mode (see `query::StatementTimeout`).
+pub fn default_write_timeout_secs() -> u64 {
+    0
 }
 
 pub fn default_idle_timeout_secs() -> u64 {
@@ -667,6 +777,53 @@ pub enum ProxyType {
 
 include!(concat!(env!("OUT_DIR"), "/database_type.rs"));
 
+/// A dialect fact that is safe to retain on a connection response after its URL is redacted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum JdbcDialectHint {
+    OceanbaseOracle,
+    Oracle,
+}
+
+/// Connection data returned to a client, with response-only metadata flattened into the JSON.
+/// This type is never used for persistence, runtime configuration, or request deserialization.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ConnectionResponse {
+    #[serde(flatten)]
+    pub config: ConnectionConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jdbc_dialect: Option<JdbcDialectHint>,
+}
+
+impl ConnectionResponse {
+    pub fn from_config(config: ConnectionConfig) -> Self {
+        let jdbc_dialect = jdbc_dialect_hint(&config);
+        Self { config, jdbc_dialect }
+    }
+
+    pub fn with_jdbc_dialect(config: ConnectionConfig, jdbc_dialect: Option<JdbcDialectHint>) -> Self {
+        Self { config, jdbc_dialect }
+    }
+}
+
+/// Derive only the approved non-sensitive mode identity from an explicit JDBC URL.
+pub fn jdbc_dialect_hint(config: &ConnectionConfig) -> Option<JdbcDialectHint> {
+    if config.db_type != DatabaseType::Jdbc {
+        return None;
+    }
+    let url = config.connection_string.as_deref()?.trim();
+    if url
+        .get(.."jdbc:oceanbase:oracle://".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("jdbc:oceanbase:oracle://"))
+    {
+        return Some(JdbcDialectHint::OceanbaseOracle);
+    }
+    if url.get(.."jdbc:oracle:".len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case("jdbc:oracle:")) {
+        return Some(JdbcDialectHint::Oracle);
+    }
+    None
+}
+
 #[derive(Deserialize)]
 struct ConnectionConfigData {
     pub id: String,
@@ -702,6 +859,10 @@ struct ConnectionConfigData {
     #[serde(default)]
     pub show_database_links: Option<bool>,
     #[serde(default)]
+    pub show_native_jobs: Option<bool>,
+    #[serde(default)]
+    pub show_user_admin: Option<bool>,
+    #[serde(default)]
     pub attached_databases: Vec<AttachedDatabaseConfig>,
     #[serde(default)]
     pub init_script: Option<String>,
@@ -715,6 +876,8 @@ struct ConnectionConfigData {
     pub connect_timeout_secs: u64,
     #[serde(default = "default_query_timeout_secs")]
     pub query_timeout_secs: u64,
+    #[serde(default = "default_write_timeout_secs")]
+    pub write_timeout_secs: u64,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     #[serde(default = "default_manual_transaction_timeout_secs")]
@@ -799,6 +962,8 @@ struct ConnectionConfigData {
     pub production_databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub production_badge_scope: Option<ProductionBadgeScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<ConnectionWatermark>,
     #[serde(default)]
     pub database_info: Option<DatabaseConnectionInfo>,
 }
@@ -826,6 +991,8 @@ impl From<ConnectionConfigData> for ConnectionConfig {
             show_system_schemas: data.show_system_schemas,
             sidebar_auto_load_all_tables: data.sidebar_auto_load_all_tables,
             show_database_links: data.show_database_links,
+            show_native_jobs: data.show_native_jobs,
+            show_user_admin: data.show_user_admin,
             attached_databases: data.attached_databases,
             init_script: data.init_script,
             color: data.color,
@@ -833,6 +1000,7 @@ impl From<ConnectionConfigData> for ConnectionConfig {
             transport_layers: data.transport_layers,
             connect_timeout_secs: data.connect_timeout_secs,
             query_timeout_secs: data.query_timeout_secs,
+            write_timeout_secs: data.write_timeout_secs,
             idle_timeout_secs: data.idle_timeout_secs,
             manual_transaction_timeout_secs: data.manual_transaction_timeout_secs,
             idle_disconnect_secs: data.idle_disconnect_secs,
@@ -875,6 +1043,7 @@ impl From<ConnectionConfigData> for ConnectionConfig {
             is_production: data.is_production,
             production_databases: data.production_databases,
             production_badge_scope: data.production_badge_scope,
+            watermark: data.watermark,
             database_info: data.database_info,
         }
     }
@@ -1071,6 +1240,12 @@ impl ConnectionConfig {
         }
     }
 
+    /// `None` means "no write deadline" (the default). A configured value never
+    /// collapses to zero, so "on" and "off" stay distinguishable.
+    pub fn effective_write_timeout_secs(&self) -> Option<u64> {
+        (self.write_timeout_secs > 0).then(|| self.write_timeout_secs.max(1))
+    }
+
     pub fn effective_query_timeout_secs(&self) -> u64 {
         if self.query_timeout_secs == 0 {
             // An explicit 0 is the UI's "no limit"; a floor must not impose one.
@@ -1168,12 +1343,20 @@ impl ConnectionConfig {
             config.driver_profile = Some("mongodb".to_string());
             config.driver_label = Some("MongoDB".to_string());
         }
-        if config.db_type == DatabaseType::SqlServer
-            && sqlserver_legacy_compatibility_param(config.url_params.as_deref())
-        {
-            config.driver_profile = Some("sqlserver-legacy".to_string());
-            config.driver_label = Some("SQL Server legacy compatibility component".to_string());
-            config.url_params = without_sqlserver_legacy_compatibility_param(config.url_params.as_deref());
+        if config.db_type == DatabaseType::SqlServer {
+            let (normalized_host, parsed_port) = normalize_sqlserver_host_port(&config.host);
+            config.host = normalized_host;
+            if let Some(port) = parsed_port {
+                config.port = port;
+                let mut ext = config.external_config.as_ref().and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                ext.insert("portExplicit".to_string(), serde_json::Value::Bool(true));
+                config.external_config = Some(serde_json::Value::Object(ext));
+            }
+            if sqlserver_legacy_compatibility_param(config.url_params.as_deref()) {
+                config.driver_profile = Some("sqlserver-legacy".to_string());
+                config.driver_label = Some("SQL Server legacy compatibility component".to_string());
+                config.url_params = without_sqlserver_legacy_compatibility_param(config.url_params.as_deref());
+            }
         }
         if config.db_type == DatabaseType::Mysql
             && config.driver_profile.as_deref().is_some_and(|profile| profile.eq_ignore_ascii_case("tdengine"))
@@ -1310,12 +1493,13 @@ impl ConnectionConfig {
             DatabaseType::Vastbase => format!("vastbase://{host}:{port}{db_part}"),
             DatabaseType::Gbase8c => format!("gbase8c://{host}:{port}{db_part}"),
             DatabaseType::Goldendb => format!("goldendb://{host}:{port}{db_part}"),
-            DatabaseType::Gaussdb => {
+            DatabaseType::Gaussdb | DatabaseType::OpenGauss => {
+                let scheme = if self.db_type == DatabaseType::OpenGauss { "opengauss" } else { "gaussdb" };
                 if is_multi_host(raw_host) {
-                    format!("gaussdb://{raw_host}{db_part}")
+                    format!("{scheme}://{raw_host}{db_part}")
                 } else {
                     let (gaussdb_host, gaussdb_port) = gaussdb_single_host_port(raw_host, port);
-                    format!("gaussdb://{gaussdb_host}:{gaussdb_port}{db_part}")
+                    format!("{scheme}://{gaussdb_host}:{gaussdb_port}{db_part}")
                 }
             }
             DatabaseType::Kwdb => format!("kwdb://{host}:{port}{db_part}"),
@@ -1326,7 +1510,6 @@ impl ConnectionConfig {
             DatabaseType::Vertica => format!("vertica://{host}:{port}{db_part}"),
             DatabaseType::Firebird => format!("firebird://{host}:{port}{db_part}"),
             DatabaseType::Exasol => format!("exasol://{host}:{port}{db_part}"),
-            DatabaseType::OpenGauss => format!("opengauss://{host}:{port}{db_part}"),
             DatabaseType::OceanbaseOracle => {
                 let base = format!("oceanbase-oracle://{host}:{port}{db_part}");
                 if params.is_empty() {
@@ -1360,6 +1543,7 @@ impl ConnectionConfig {
             DatabaseType::Sundb => format!("sundb://{host}:{port}{db_part}"),
             DatabaseType::Oscar => format!("oscar://{host}:{port}{db_part}"),
             DatabaseType::Tdengine => format!("tdengine://{host}:{port}{db_part}"),
+            DatabaseType::Cnosdb => format!("cnosdb://{host}:{port}{db_part}"),
             DatabaseType::Xugu => format!("xugu://{host}:{port}{db_part}"),
             DatabaseType::Iotdb => {
                 let base = format!("iotdb://{host}:{port}{db_part}");
@@ -1515,13 +1699,14 @@ impl ConnectionConfig {
             DatabaseType::Goldendb => {
                 format!("goldendb://{}:{}@{host}:{port}{db_part}", username, password)
             }
-            DatabaseType::Gaussdb => {
+            DatabaseType::Gaussdb | DatabaseType::OpenGauss => {
+                let scheme = if self.db_type == DatabaseType::OpenGauss { "opengauss" } else { "gaussdb" };
                 if is_multi_host(raw_host) {
                     // Multi-host: host1:port1,host2:port2 — each host already has its port embedded
-                    format!("gaussdb://{}:{}@{raw_host}{db_part}", username, password)
+                    format!("{scheme}://{}:{}@{raw_host}{db_part}", username, password)
                 } else {
                     let (gaussdb_host, gaussdb_port) = gaussdb_single_host_port(raw_host, port);
-                    format!("gaussdb://{}:{}@{gaussdb_host}:{gaussdb_port}{db_part}", username, password)
+                    format!("{scheme}://{}:{}@{gaussdb_host}:{gaussdb_port}{db_part}", username, password)
                 }
             }
             DatabaseType::Kwdb => {
@@ -1547,9 +1732,6 @@ impl ConnectionConfig {
             }
             DatabaseType::Exasol => {
                 format!("exasol://{}:{}@{host}:{port}{db_part}", username, password)
-            }
-            DatabaseType::OpenGauss => {
-                format!("opengauss://{}:{}@{host}:{port}{db_part}", username, password)
             }
             DatabaseType::OceanbaseOracle => {
                 let base = format!("oceanbase-oracle://{}:{}@{host}:{port}{db_part}", username, password);
@@ -1640,6 +1822,9 @@ impl ConnectionConfig {
             }
             DatabaseType::Tdengine => {
                 format!("tdengine://{}:{}@{host}:{port}{db_part}", username, password)
+            }
+            DatabaseType::Cnosdb => {
+                format!("cnosdb://{}:{}@{host}:{port}{db_part}", username, password)
             }
             DatabaseType::Xugu => {
                 format!("xugu://{}:{}@{host}:{port}{db_part}", username, password)
@@ -1881,6 +2066,38 @@ fn sqlserver_url_param_parts(params: Option<&str>) -> Vec<(Option<char>, &str)> 
 
     parts.push((separator, &source[start..]));
     parts
+}
+
+/// Returns the value of a SQL Server URL parameter. Keys match case-insensitively and the last
+/// occurrence wins. Brace-quoted values are returned as written; other values are percent-decoded.
+pub fn sqlserver_url_param(params: Option<&str>, key: &str) -> Result<Option<String>, String> {
+    let property = sqlserver_url_param_parts(params)
+        .into_iter()
+        .rev()
+        .filter_map(|(_, part)| part.split_once('='))
+        .find(|(part_key, _)| percent_decode_str(part_key.trim()).decode_utf8_lossy().eq_ignore_ascii_case(key));
+    let Some((_, value)) = property else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if let Some(quoted) = value.strip_prefix('{').and_then(|value| value.strip_suffix('}')) {
+        return Ok(Some(quoted.to_owned()));
+    }
+    percent_decode_str(value)
+        .decode_utf8()
+        .map(|value| Some(value.into_owned()))
+        .map_err(|_| format!("Invalid SQL Server {key} URL parameter"))
+}
+
+pub fn sqlserver_url_instance_name(params: Option<&str>) -> Result<Option<String>, String> {
+    let Some(name) = sqlserver_url_param(params, "instanceName")? else {
+        return Ok(None);
+    };
+    // A name must not be interpreted as part of the host or port.
+    if name.contains(['\\', ',', ':', '{', '}']) || name.chars().any(char::is_control) {
+        return Err("Invalid SQL Server instanceName URL parameter".to_owned());
+    }
+    Ok((!name.is_empty()).then_some(name))
 }
 
 fn sqlserver_legacy_compatibility_part(part: &str) -> bool {
@@ -2390,13 +2607,39 @@ fn normalize_postgres_url_params(value: &str, force_tls: bool) -> String {
             || key.eq_ignore_ascii_case("port")
             || key.eq_ignore_ascii_case("stringtype")
         {
-        } else if key.eq_ignore_ascii_case("charset")
-            || key.eq_ignore_ascii_case("require_ssl")
-            || key.eq_ignore_ascii_case("verify_ca")
-            || key.eq_ignore_ascii_case("verify_identity")
+        } else if key.eq_ignore_ascii_case("charset") {
+            // Driver-specific parameter from another engine; tokio-postgres
+            // rejects unknown URL keys, so it is removed.
+        } else if key.eq_ignore_ascii_case("require_ssl")
+            || key.eq_ignore_ascii_case("requireSSL")
+            || key.eq_ignore_ascii_case("useSSL")
         {
-            // Driver-specific parameters may be present in older/imported
-            // saved connections. tokio-postgres rejects unknown URL keys.
+            // JDBC/MySQL "use TLS" flag: keep the intent by asking for TLS
+            // instead of dropping it, otherwise a migrated connection silently
+            // falls back to opportunistic TLS.
+            if matches!(
+                percent_decode_str(raw_value).decode_utf8_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                parts.push("sslmode=require".to_string());
+            }
+        } else if key.eq_ignore_ascii_case("verify_ca")
+            || key.eq_ignore_ascii_case("verifyServerCertificate")
+            || key.eq_ignore_ascii_case("verifyServerCert")
+        {
+            if matches!(
+                percent_decode_str(raw_value).decode_utf8_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                parts.push("sslmode=verify-ca".to_string());
+            }
+        } else if key.eq_ignore_ascii_case("verify_identity") {
+            if matches!(
+                percent_decode_str(raw_value).decode_utf8_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                parts.push("sslmode=verify-full".to_string());
+            }
         } else {
             parts.push(part.to_string());
         }
@@ -2656,7 +2899,10 @@ fn parse_jdbc_transport_endpoint(url: &str) -> Result<JdbcTransportEndpoint, Str
 
     // jdbc:oracle:thin:@host:port:SID  or  jdbc:oracle:thin:@//host:port/service
     if let Some(after) = rest.strip_prefix("oracle:") {
-        let at_pos = after.find('@').ok_or_else(|| "unsupported URL format".to_string())?;
+        // Credentials may contain `@`, so the host-separating `@` is the last one
+        // before the query string (`jdbc:oracle:thin:user/p@ss@host:1521:ORCL`).
+        let credentials_end = after.find('?').unwrap_or(after.len());
+        let at_pos = after[..credentials_end].rfind('@').ok_or_else(|| "unsupported URL format".to_string())?;
         let after_at = &after[at_pos + 1..];
         if after_at.trim_start().starts_with('(') {
             let host = oracle_descriptor_value(after_at, "HOST").ok_or_else(|| "unsupported URL format".to_string())?;
@@ -2665,16 +2911,15 @@ fn parse_jdbc_transport_endpoint(url: &str) -> Result<JdbcTransportEndpoint, Str
                 .ok_or_else(|| "unsupported URL format".to_string())?;
             return Ok(JdbcTransportEndpoint::Standard { host, port });
         }
-        let after_at = after_at.strip_prefix("//").unwrap_or(after_at);
-        let host_port =
-            after_at.split(&['/', ':', '?'][..]).next().ok_or_else(|| "unsupported URL format".to_string())?;
-        let port_str = after_at
-            .strip_prefix(host_port)
-            .and_then(|value| value.strip_prefix(':'))
-            .and_then(|value| value.split(&[':', '/', ';', '?'][..]).next())
-            .ok_or_else(|| "unsupported URL format".to_string())?;
-        let port = port_str.parse().map_err(|_| "unsupported URL format".to_string())?;
-        return Ok(JdbcTransportEndpoint::Standard { host: host_port.to_string(), port });
+        return parse_jdbc_at_host_port(after_at);
+    }
+
+    // Oracle-style `@host:port` addressing used by other vendors without `://`,
+    // e.g. GaussDB 100 / Zenith: jdbc:zenith:@host:port[/db][?props]
+    if !rest.contains("://") {
+        if let Some(at_pos) = rest.find(":@").filter(|at_pos| is_jdbc_subprotocol_prefix(&rest[..*at_pos])) {
+            return parse_jdbc_at_host_port(&rest[at_pos + 2..]);
+        }
     }
 
     // jdbc:sqlserver://host:port;prop=val  or  jdbc:sqlserver://host\instance:port;...
@@ -2702,6 +2947,40 @@ fn parse_jdbc_transport_endpoint(url: &str) -> Result<JdbcTransportEndpoint, Str
     let (host, port) = host_port.rsplit_once(':').ok_or_else(|| "unsupported URL format".to_string())?;
     let port = port.parse().map_err(|_| "unsupported URL format".to_string())?;
     Ok(JdbcTransportEndpoint::Standard { host: host.to_string(), port })
+}
+
+/// Parses the `host:port[...]` part that follows `@` in Oracle thin and
+/// Oracle-style (`jdbc:zenith:@host:port`) URLs.
+fn parse_jdbc_at_host_port(after_at: &str) -> Result<JdbcTransportEndpoint, String> {
+    let after_at = after_at.strip_prefix("//").unwrap_or(after_at);
+    let address = after_at.split(&['/', '?', ';'][..]).next().unwrap_or(after_at);
+    if address.contains(',') {
+        return Err("multiple host addresses cannot be routed through one tunnel".to_string());
+    }
+    // `[2001:db8::1]:1521`: the brackets are dropped so the caller sees the bare address.
+    let (host, rest) = if let Some(bracketed) = after_at.strip_prefix('[') {
+        let close = bracketed.find(']').ok_or_else(|| "unsupported URL format".to_string())?;
+        // `close` is relative to `bracketed`, which starts one byte after the `[`;
+        // the port follows the `]:` pair and may still carry a path or query.
+        let rest = after_at.get(close + 2..).ok_or_else(|| "unsupported URL format".to_string())?;
+        (&after_at[1..=close], rest.strip_prefix(':').unwrap_or(rest))
+    } else {
+        after_at.split_once(':').ok_or_else(|| "unsupported URL format".to_string())?
+    };
+    if host.is_empty() || host.contains(&['/', '?', ';', '@'][..]) || host.chars().any(char::is_whitespace) {
+        return Err("unsupported URL format".to_string());
+    }
+    let port_str = rest.split(&[':', '/', ';', '?', ']'][..]).next().unwrap_or(rest);
+    let port = port_str.parse().map_err(|_| "unsupported URL format".to_string())?;
+    Ok(JdbcTransportEndpoint::Standard { host: host.to_string(), port })
+}
+
+/// `jdbc:` is followed by one or more `:`-separated subprotocol names before
+/// the vendor-specific part. Anything with a path, property or value delimiter
+/// is not a subprotocol, so a later `:@` belongs to a password or path.
+fn is_jdbc_subprotocol_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.split(':').all(|segment| !segment.is_empty() && !segment.contains(&['/', '?', ';', '=', '@'][..]))
 }
 
 fn parse_as400_jdbc_endpoint(url: &str, subname: &str) -> Result<As400JdbcEndpoint, String> {
@@ -2935,7 +3214,13 @@ pub fn rewrite_jdbc_url_host(url: &str, new_host: &str, new_port: u16) -> Result
         }
     }
 
-    let old_authority = format!("{old_host}:{old_port}");
+    // The URL keeps whatever bracket style it was written with, so an existing
+    // `[2001:db8::1]:1521` is rewritten in place instead of failing to match.
+    let old_authority = if old_host.contains(':') && url.contains(&format!("[{old_host}]:{old_port}")) {
+        format!("[{old_host}]:{old_port}")
+    } else {
+        format!("{old_host}:{old_port}")
+    };
     let new_authority = format!("{}:{new_port}", bracket_ipv6(new_host));
     let rewritten = url.replacen(&old_authority, &new_authority, 1);
     if rewritten == url {
@@ -3072,6 +3357,58 @@ fn gaussdb_single_host_port(host: &str, default_port: u16) -> (String, u16) {
     (bracket_ipv6(host), default_port)
 }
 
+pub fn normalize_sqlserver_host_port(raw_host: &str) -> (String, Option<u16>) {
+    let parse_port = |value: &str| {
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<u16>().ok().filter(|port| *port > 0)
+    };
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+
+    let without_tcp = if trimmed.to_ascii_lowercase().starts_with("tcp:") { trimmed[4..].trim() } else { trimmed };
+
+    // Bracketed IPv6: [fe80::1],9005 or [::1]:9005 or [::1]
+    if without_tcp.starts_with('[') {
+        if let Some(close) = without_tcp.find(']') {
+            let bracketed = &without_tcp[..=close];
+            let remainder = without_tcp[close + 1..].trim();
+            if let Some(port_str) = remainder.strip_prefix(',').or_else(|| remainder.strip_prefix(':')) {
+                if let Some(port) = parse_port(port_str) {
+                    return (bracketed.to_string(), Some(port));
+                }
+            }
+            return (if remainder.is_empty() { bracketed } else { without_tcp }.to_string(), None);
+        }
+    }
+
+    // Comma-separated port: host,port or host\instance,port
+    if let Some((server_part, port_part)) = without_tcp.rsplit_once(',') {
+        let candidate_host = server_part.trim();
+        let candidate_port = port_part.trim();
+        if let Some(port) = parse_port(candidate_port) {
+            return (candidate_host.to_string(), Some(port));
+        }
+    }
+
+    // Colon-separated port: host:port (single colon only to avoid unbracketed IPv6)
+    if without_tcp.matches(':').count() == 1 {
+        if let Some((server_part, port_part)) = without_tcp.rsplit_once(':') {
+            let candidate_host = server_part.trim();
+            let candidate_port = port_part.trim();
+            if let Some(port) = parse_port(candidate_port) {
+                return (candidate_host.to_string(), Some(port));
+            }
+        }
+    }
+
+    (without_tcp.to_string(), None)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3100,9 +3437,42 @@ mod tests {
     use super::{
         database_info_from_protocol_value, default_query_timeout_secs, default_redis_key_separator,
         default_ssh_connect_timeout_secs, sqlserver_legacy_compatibility_param,
-        without_sqlserver_legacy_compatibility_param, ConnectionConfig, ConnectionTestResult, DatabaseConnectionInfo,
-        DatabaseType, IdentifierCase, ProductionBadgeScope, ProxyTunnelConfig, ProxyType, TransportLayerConfig,
+        without_sqlserver_legacy_compatibility_param, ConnectionConfig, ConnectionResponse, ConnectionTestResult,
+        DatabaseConnectionInfo, DatabaseType, IdentifierCase, ProductionBadgeScope, ProxyTunnelConfig, ProxyType,
+        TransportLayerConfig,
     };
+
+    #[test]
+    fn connection_response_derives_approved_hints_from_explicit_jdbc_url() {
+        let mut config = mysql_config("root", "", None);
+        config.db_type = DatabaseType::Jdbc;
+        config.connection_string = Some(" JDBC:OCEANBASE:ORACLE://host/service ".into());
+        let response = ConnectionResponse::from_config(config.clone());
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["jdbc_dialect"], "oceanbase-oracle");
+        assert_eq!(value["db_type"], "jdbc");
+        assert_eq!(response.config, config);
+
+        config.connection_string = Some("jdbc:oracle:thin:@host/service".into());
+        let oracle_response = ConnectionResponse::from_config(config.clone());
+        let oracle_value = serde_json::to_value(&oracle_response).unwrap();
+        assert_eq!(oracle_value["jdbc_dialect"], "oracle");
+        assert_eq!(oracle_value["db_type"], "jdbc");
+
+        config.connection_string = Some("jdbc:mysql://host:3306/service".into());
+        assert!(serde_json::to_value(ConnectionResponse::from_config(config.clone()))
+            .unwrap()
+            .get("jdbc_dialect")
+            .is_none());
+        config.connection_string = Some("jdbc:oceanbase:oracle://host/service".into());
+        config.db_type = DatabaseType::Oracle;
+        assert!(serde_json::to_value(ConnectionResponse::from_config(config)).unwrap().get("jdbc_dialect").is_none());
+
+        let mut legacy = serde_json::to_value(&response.config).unwrap();
+        legacy["jdbc_dialect"] = serde_json::json!("oceanbase-oracle");
+        let restored: ConnectionConfig = serde_json::from_value(legacy).unwrap();
+        assert!(serde_json::to_value(restored).unwrap().get("jdbc_dialect").is_none());
+    }
 
     #[test]
     fn default_query_timeout_is_sixty_seconds() {
@@ -3139,7 +3509,8 @@ mod tests {
                 "productName": "H2",
                 "currentDatabase": "app",
                 "serverCharset": "utf8mb4",
-                "jdbcVersion": "4.2"
+                "jdbcVersion": "4.2",
+                "compatibilityMode": "oracle"
             }
         }))
         .unwrap();
@@ -3147,6 +3518,7 @@ mod tests {
         assert_eq!(parsed.current_database.as_deref(), Some("app"));
         assert_eq!(parsed.server_charset.as_deref(), Some("utf8mb4"));
         assert_eq!(parsed.jdbc_version.as_deref(), Some("4.2"));
+        assert_eq!(parsed.compatibility_mode.as_deref(), Some("oracle"));
         assert_eq!(database_info_from_protocol_value(&serde_json::json!({ "ok": true })), None);
     }
 
@@ -3223,6 +3595,23 @@ mod tests {
     }
 
     #[test]
+    fn connection_watermark_round_trips_as_optional_presentation() {
+        let mut value = serde_json::to_value(mysql_config("root", "", Some("app"))).unwrap();
+        assert!(value.get("watermark").is_none());
+        assert!(serde_json::from_value::<ConnectionConfig>(value.clone()).unwrap().watermark.is_none());
+
+        for watermark in [
+            serde_json::json!({"mode": "auto"}),
+            serde_json::json!({"mode": "custom", "text": "UAT", "font_size": 48, "color": "#4488aa"}),
+            serde_json::json!({"mode": "off"}),
+        ] {
+            value["watermark"] = watermark.clone();
+            let config: ConnectionConfig = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(config).unwrap()["watermark"], watermark);
+        }
+    }
+
+    #[test]
     fn production_badge_scope_legacy_and_all_options_round_trip() {
         let mut value = serde_json::to_value(mysql_config("root", "", Some("app"))).unwrap();
         value["is_production"] = serde_json::json!(true);
@@ -3269,6 +3658,24 @@ mod tests {
         assert_eq!(serde_json::to_value(hidden).unwrap()["show_database_links"], serde_json::json!(false));
     }
 
+    #[test]
+    fn sidebar_visibility_preferences_round_trip() {
+        let base = serde_json::json!({
+            "id": "sidebar", "name": "Sidebar", "db_type": "oracle", "host": "localhost",
+            "port": 1521, "username": "test", "password": ""
+        });
+        for field in ["show_database_links", "show_native_jobs", "show_user_admin"] {
+            let legacy: ConnectionConfig = serde_json::from_value(base.clone()).unwrap();
+            assert!(serde_json::to_value(legacy).unwrap().get(field).is_none());
+            for visible in [true, false] {
+                let mut value = base.clone();
+                value[field] = serde_json::json!(visible);
+                let config: ConnectionConfig = serde_json::from_value(value).unwrap();
+                assert_eq!(serde_json::to_value(config).unwrap()[field], serde_json::json!(visible));
+            }
+        }
+    }
+
     fn mysql_config(username: &str, password: &str, database: Option<&str>) -> ConnectionConfig {
         ConnectionConfig {
             oracle_oci_nls_lang: None,
@@ -3294,12 +3701,15 @@ mod tests {
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: super::default_connect_timeout_secs(),
             query_timeout_secs: default_query_timeout_secs(),
+            write_timeout_secs: 0,
             idle_timeout_secs: super::default_idle_timeout_secs(),
             manual_transaction_timeout_secs: super::default_manual_transaction_timeout_secs(),
             idle_disconnect_secs: super::default_idle_disconnect_secs(),
@@ -3340,6 +3750,7 @@ mod tests {
             is_production: false,
             production_databases: vec![],
             production_badge_scope: None,
+            watermark: None,
             database_info: None,
         }
     }
@@ -3815,6 +4226,40 @@ mod tests {
     }
 
     #[test]
+    fn ssh_layer_local_port_is_optional_and_round_trips() {
+        let cases = [(serde_json::json!({}), None), (serde_json::json!({ "local_port": 4059 }), Some(4059_u16))];
+        for (layer_fields, expected) in cases {
+            let mut layer =
+                serde_json::json!({ "type": "ssh", "id": "ssh-1", "host": "bastion", "port": 22, "user": "deploy" });
+            layer.as_object_mut().unwrap().extend(layer_fields.as_object().unwrap().clone());
+            let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+                "id": "id",
+                "name": "name",
+                "db_type": "mysql",
+                "host": "10.1.2.3",
+                "port": 3306,
+                "username": "root",
+                "password": "",
+                "database": null,
+                "transport_layers": [layer]
+            }))
+            .unwrap();
+            let TransportLayerConfig::Ssh(ssh) = &config.transport_layers[0] else {
+                panic!("expected ssh layer");
+            };
+            assert_eq!(ssh.local_port, expected);
+
+            let saved = serde_json::to_value(&config).unwrap();
+            match expected {
+                Some(port) => assert_eq!(saved["transport_layers"][0]["local_port"], port),
+                None => assert!(saved["transport_layers"][0].get("local_port").is_none()),
+            }
+            let restored: ConnectionConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.transport_layers, config.transport_layers);
+        }
+    }
+
+    #[test]
     fn query_timeout_zero_disables_timeout() {
         let mut config = mysql_config("root", "", None);
         config.query_timeout_secs = 0;
@@ -4153,6 +4598,64 @@ mod tests {
         assert_eq!(canonical.driver_profile.as_deref(), Some("sqlserver"));
         assert_eq!(canonical.driver_label.as_deref(), Some("SQL Server"));
         assert_eq!(canonical.url_params.as_deref(), Some("applicationName=dbx&encrypt=false"));
+    }
+
+    #[test]
+    fn normalize_sqlserver_host_port_handles_commas_colons_and_tcp_prefix() {
+        assert_eq!(super::normalize_sqlserver_host_port("gg.test.com,9005"), ("gg.test.com".to_string(), Some(9005)));
+        assert_eq!(
+            super::normalize_sqlserver_host_port("tcp:gg.test.com,9005"),
+            ("gg.test.com".to_string(), Some(9005))
+        );
+        assert_eq!(super::normalize_sqlserver_host_port("tcp:gg.test.com"), ("gg.test.com".to_string(), None));
+        assert_eq!(super::normalize_sqlserver_host_port("gg.test.com:9005"), ("gg.test.com".to_string(), Some(9005)));
+        assert_eq!(
+            super::normalize_sqlserver_host_port(" 192.168.1.100, 14333 "),
+            ("192.168.1.100".to_string(), Some(14333))
+        );
+        assert_eq!(
+            super::normalize_sqlserver_host_port(r"192.168.1.10\SQL2022,14333"),
+            (r"192.168.1.10\SQL2022".to_string(), Some(14333))
+        );
+        assert_eq!(
+            super::normalize_sqlserver_host_port(r"tcp:192.168.1.10\SQL2022"),
+            (r"192.168.1.10\SQL2022".to_string(), None)
+        );
+        assert_eq!(super::normalize_sqlserver_host_port("[::1],9005"), ("[::1]".to_string(), Some(9005)));
+        assert_eq!(super::normalize_sqlserver_host_port("[::1]:9005"), ("[::1]".to_string(), Some(9005)));
+        assert_eq!(super::normalize_sqlserver_host_port("[fe80::1]"), ("[fe80::1]".to_string(), None));
+        assert_eq!(super::normalize_sqlserver_host_port("localhost"), ("localhost".to_string(), None));
+        assert_eq!(super::normalize_sqlserver_host_port(""), ("".to_string(), None));
+    }
+
+    #[test]
+    fn sqlserver_canonicalized_normalizes_host_with_port_and_sets_explicit_flag() {
+        let mut config = mysql_config("sa", "secret", Some("master"));
+        config.db_type = DatabaseType::SqlServer;
+        config.host = "gg.test.com,9005".to_string();
+        config.port = 1433;
+
+        let canonical = config.canonicalized();
+        assert_eq!(canonical.host, "gg.test.com");
+        assert_eq!(canonical.port, 9005);
+        assert!(canonical.sqlserver_port_explicit());
+
+        let mut tcp_config = mysql_config("sa", "secret", Some("master"));
+        tcp_config.db_type = DatabaseType::SqlServer;
+        tcp_config.host = "tcp:sql.example.com,1444".to_string();
+        tcp_config.port = 1433;
+
+        let canonical_tcp = tcp_config.canonicalized();
+        assert_eq!(canonical_tcp.host, "sql.example.com");
+        assert_eq!(canonical_tcp.port, 1444);
+        assert!(canonical_tcp.sqlserver_port_explicit());
+    }
+
+    #[test]
+    fn sqlserver_invalid_endpoint_text_is_not_silently_retargeted() {
+        for host in ["[::1],70000", "[::1]:oops", "[::1]:0", "[::1]unexpected", "server:1e3", "server,0x599"] {
+            assert_eq!(super::normalize_sqlserver_host_port(host), (host.to_string(), None));
+        }
     }
 
     #[test]
@@ -4595,6 +5098,21 @@ mod tests {
     }
 
     #[test]
+    fn opengauss_urls_support_single_and_multiple_endpoints() {
+        let mut config = mysql_config("tester", "secret", None);
+        config.db_type = DatabaseType::OpenGauss;
+        config.host = "db.example.test:15400".to_string();
+        assert_eq!(config.redacted_connection_url(), "opengauss://db.example.test:15400/postgres");
+
+        config.host = "db.example.test:15400,[2001:db8::1]:15401".to_string();
+        assert_eq!(config.redacted_connection_url(), "opengauss://db.example.test:15400,[2001:db8::1]:15401/postgres");
+        assert_eq!(
+            config.connection_url(),
+            "opengauss://tester:secret@db.example.test:15400,[2001:db8::1]:15401/postgres"
+        );
+    }
+
+    #[test]
     fn kwdb_url_defaults_to_defaultdb_database() {
         let mut config = mysql_config("root", "secret", None);
         config.db_type = DatabaseType::Kwdb;
@@ -4653,6 +5171,16 @@ mod tests {
         config.url_params = Some("authSource=app".to_string());
 
         assert_eq!(config.connection_url(), "mongodb://root:secret@10.1.2.3:17000/app?authSource=app");
+    }
+
+    #[test]
+    fn mongodb_form_url_preserves_lowercase_auth_source() {
+        let mut config = mongodb_config("root", "secret", Some("app"));
+        config.url_params = Some("authsource=app".to_string());
+
+        // Option keys are case-insensitive: the explicit value must win over the
+        // admin default instead of producing a duplicate key the driver rejects.
+        assert_eq!(config.connection_url(), "mongodb://root:secret@10.1.2.3:17000/app?authsource=app");
     }
 
     #[test]
@@ -5300,6 +5828,63 @@ mod tests {
         let url = "jdbc:sqlserver://mshost:1433;databaseName=master";
         let rewritten = super::rewrite_jdbc_url_host(url, "127.0.0.1", 54321).unwrap();
         assert_eq!(rewritten, "jdbc:sqlserver://127.0.0.1:54321;databaseName=master");
+    }
+
+    #[test]
+    fn parse_and_rewrite_zenith_at_host_port() {
+        let url = "jdbc:zenith:@172.22.154.76:1888";
+        assert_eq!(super::parse_jdbc_host_port(url), Some(("172.22.154.76".to_string(), 1888)));
+        assert!(super::validate_jdbc_transport_url(url).is_ok());
+        assert_eq!(super::rewrite_jdbc_url_host(url, "127.0.0.1", 41888).unwrap(), "jdbc:zenith:@127.0.0.1:41888");
+
+        let with_db = "jdbc:zenith:@db.example.com:1888/app?useSSL=false";
+        assert_eq!(super::parse_jdbc_host_port(with_db), Some(("db.example.com".to_string(), 1888)));
+        assert_eq!(
+            super::rewrite_jdbc_url_host(with_db, "127.0.0.1", 41888).unwrap(),
+            "jdbc:zenith:@127.0.0.1:41888/app?useSSL=false"
+        );
+    }
+
+    #[test]
+    fn zenith_at_host_port_requires_a_subprotocol_prefix() {
+        for url in [
+            "jdbc::@10.0.0.1:1888",
+            "jdbc:sybase:Tds:db:5000;password=a:@evil:1234",
+            "jdbc:h2:file:/dir:@evil:1234/db",
+            "jdbc:zenith:@:1888",
+            "jdbc:zenith:@user@host:1888",
+            "jdbc:zenith:@bad host:1888",
+        ] {
+            assert!(super::parse_jdbc_host_port(url).is_none(), "{url}");
+        }
+        assert_eq!(super::parse_jdbc_host_port("jdbc:zenith:@host:1888"), Some(("host".to_string(), 1888)));
+    }
+
+    #[test]
+    fn oracle_style_at_host_port_accepts_bracketed_ipv6() {
+        let url = "jdbc:zenith:@[2001:db8::1]:1888";
+        assert_eq!(super::parse_jdbc_host_port(url), Some(("2001:db8::1".to_string(), 1888)));
+        assert_eq!(super::rewrite_jdbc_url_host(url, "::1", 41888).unwrap(), "jdbc:zenith:@[::1]:41888");
+        assert_eq!(
+            super::parse_jdbc_host_port("jdbc:oracle:thin:@//[2001:db8::1]:1521/ORCL"),
+            Some(("2001:db8::1".to_string(), 1521))
+        );
+    }
+
+    #[test]
+    fn oracle_thin_credentials_may_contain_at_signs() {
+        let url = "jdbc:oracle:thin:user/p@ss@orahost:1521:ORCL";
+        assert_eq!(super::parse_jdbc_host_port(url), Some(("orahost".to_string(), 1521)));
+        assert_eq!(
+            super::rewrite_jdbc_url_host(url, "127.0.0.1", 41888).unwrap(),
+            "jdbc:oracle:thin:user/p@ss@127.0.0.1:41888:ORCL"
+        );
+    }
+
+    #[test]
+    fn zenith_multi_host_is_rejected_with_reason() {
+        let err = super::validate_jdbc_transport_url("jdbc:zenith:@10.0.0.1:1888,10.0.0.2:1888").unwrap_err();
+        assert!(err.contains("multiple host addresses"), "{err}");
     }
 
     #[test]

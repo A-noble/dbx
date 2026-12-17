@@ -105,6 +105,12 @@ pub struct BackendErrorDiagnostics {
     adapter_code: Option<String>,
 }
 
+impl BackendErrorDiagnostics {
+    pub fn category(&self) -> Option<&str> {
+        self.category.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransactionOutcome {
@@ -157,6 +163,18 @@ pub struct BackendError {
 }
 
 impl BackendError {
+    pub fn from_pl_debug_admission_rejection(message: &str) -> Self {
+        Self::new(
+            catalog_entry(CatalogCode::PlDebugAdmissionRejected),
+            BackendErrorSource::LegacyBackend,
+            BackendErrorOrigin::backend(),
+            BackendOperationOutcome::NotStarted,
+            BTreeMap::new(),
+            bounded_detail(message),
+            None,
+        )
+    }
+
     pub fn from_manual_transaction_failure(
         kind: ManualTransactionFailureKind,
         outcome: TransactionOutcome,
@@ -425,6 +443,17 @@ impl BackendError {
         self.diagnostics.as_ref()
     }
 
+    /// Whether the envelope carries a SQL-category failure (syntax/execution
+    /// error reported by the engine or driver). HTTP boundaries map this to a
+    /// 4xx status instead of 500 so user-side SQL mistakes are not counted as
+    /// server faults by gateways and monitoring.
+    pub fn is_sql_error(&self) -> bool {
+        self.diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.category())
+            .is_some_and(|category| category == "sql")
+    }
+
     pub fn error_position(&self) -> Option<crate::sql_error_position::SqlErrorPosition> {
         self.error_position
     }
@@ -459,6 +488,7 @@ impl BackendError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CatalogCode {
+    PlDebugAdmissionRejected,
     ConnectionFailed,
     ConnectionInterrupted,
     TimeoutNotStarted,
@@ -509,6 +539,15 @@ const NO_PARAMS: &[ParamSpec] = &[];
 
 fn catalog_entry(code: CatalogCode) -> &'static CatalogEntry {
     const ENTRIES: &[(CatalogCode, CatalogEntry)] = &[
+        (
+            CatalogCode::PlDebugAdmissionRejected,
+            CatalogEntry {
+                code: "DBX-PLDEBUG-1001",
+                message_key: "backendErrors.plDebug.admissionRejected",
+                params: NO_PARAMS,
+                help_url: None,
+            },
+        ),
         (
             CatalogCode::TransactionUnsupported,
             CatalogEntry {

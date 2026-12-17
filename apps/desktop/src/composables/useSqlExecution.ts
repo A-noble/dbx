@@ -1,10 +1,13 @@
-import { ref, watch, type Ref, type ComputedRef } from "vue";
+import { shouldReportOracleCompilationErrors } from "@/lib/query/oracleCompilationErrors";
+import { getCurrentScope, onScopeDispose, ref, watch, type Ref, type ComputedRef } from "vue";
 import { useI18n } from "vue-i18n";
 import { useQueryStore } from "@/stores/queryStore";
 import { useHistoryStore } from "@/stores/historyStore";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useToast } from "@/composables/useToast";
+import { tabResultGroupPendingChangesState } from "@/lib/dataGrid/dataGridPendingChanges";
+import { resultGridInstanceKey } from "@/lib/tabs/tabPresentation";
 import { isSingleDatabase, usesTreeSchemaMode } from "@/lib/database/databaseCapabilities";
 import { supportsConnectionScopedQueryExecution } from "@/lib/database/databaseFeatureSupport";
 import { supportsTransaction } from "@/lib/database/databaseFeatureSupport";
@@ -14,7 +17,7 @@ import { supportsConnectionLevelSqlExecution } from "@/lib/connection/connection
 import { classifySqlActivityKind } from "@/lib/history/historyActivityKind";
 import { sqlMetadataRefreshTarget } from "@/lib/sql/sqlMetadataRefresh";
 import { invalidateObjectMetadataCache } from "@/lib/metadata/objectMetadataCache";
-import { defaultViewForResult } from "@/lib/query/queryResultDefaultView";
+import { defaultViewForResult, statementRunsWithoutResultGrid } from "@/lib/query/queryResultDefaultView";
 import { isQueryExecutionErrorResult } from "@/lib/query/queryResultError";
 import { classifyRedisCommandSafety } from "@/lib/redis/redisCommandSafety";
 import { isRedisCommentLine } from "@/lib/redis/redisCommandTokenizer";
@@ -26,24 +29,35 @@ import { extractSqlParameterDescriptors, type SqlParameterDescriptor, type SqlPa
 import { expandSqlVariables } from "@/lib/sql/sqlVariables";
 import { enabledSqlParameterSyntaxes, resolveSqlVariableSyntaxToggles } from "@/lib/sql/sqlVariableSyntax";
 import { assessProductionSql } from "@/lib/database/productionSafety";
+import { evaluateSqlDangerGuard, type SqlDangerGuardDecision } from "@/lib/sql/ddlExecutionGuard";
 import { ensureReadOnlyWriteAccess } from "@/lib/database/readOnlyWriteAccess";
+import { mysqlDataCharsetEnabled } from "@/lib/connection/mysqlDataCharset";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
 import type { SqlExecutionDangerRequest } from "@/stores/sqlExecutionDangerStore";
 import type { ConnectionConfig, DatabaseType, QueryResult, QueryTab } from "@/types/database";
 import type { MultiDbExecutionTarget, MultiDbResultRunExecution, MultiDbTargetExecutionResult, MultiDbManualTransaction } from "@/types/sqlExecution";
-import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
+import { codeMirrorSqlDialectForConnection, effectiveDatabaseTypeForConnection, kingbaseSqlDatabaseType } from "@/lib/database/jdbcDialect";
+import { oracleTriggerReadOptions } from "@/lib/database/oracleTriggerIdentity";
 import type { SqlExecutionTargetContext } from "@/lib/database/sqlExecutionTargetRegistry";
 import { MULTI_SOURCE_MAX_ROWS_PER_SOURCE } from "@/lib/query/multiSourceResult";
 import { translateBackendError } from "@/i18n/backend-errors";
 import type { SqlExecutionDeferredReason, SqlExecutionNotStartedReason, SqlExecutionOutcome } from "@/lib/sql/sqlExecutionOutcome";
+import { isObjectDependencySection } from "@/lib/database/objectDependencyDetails";
 
 const DANGER_RE = /^\s*(DROP|DELETE|TRUNCATE|ALTER|UPDATE|MERGE|REPLACE)\b/i;
 
 interface SqlExecutionOptions {
   openInNewResultTab?: boolean;
   editorViewportRequestId?: number;
+  syntaxDialect?: SqlExecutionSnapshot["syntaxDialect"];
   /** Tab that owns this execution request; resolved once, never re-read from the global active tab. */
   tabId?: string;
+  /**
+   * Overrides the per-connection query timeout for this request only. `0` means
+   * the client never gives up, which is what the script runner needs: a long
+   * anonymous block or migration can legitimately run for hours.
+   */
+  timeoutSecsOverride?: number;
 }
 
 /**
@@ -56,6 +70,23 @@ interface SqlExecutionContext {
   connection: ConnectionConfig | undefined;
 }
 
+/**
+ * Execution target a pending SQL-parameter request was captured against. The
+ * parameter dialog is modeless, so the tab's target can change while a request
+ * is parked on it (sidebar database/catalog picker, a `USE` statement from a
+ * second run, a connection rebind); the captured SQL must never execute
+ * against a target other than the one the request started on.
+ */
+interface SqlParameterRequestTarget {
+  connectionId?: string;
+  catalog?: string;
+  database?: string;
+  schema?: string;
+}
+
+/** Result of asking the SQL-parameter dialog to park a request. */
+type SqlParameterPromptOutcome = "parked" | "blocked" | "skip";
+
 interface TargetSqlExecutionInput {
   tab: QueryTab;
   connection: ConnectionConfig;
@@ -67,6 +98,7 @@ interface TargetSqlExecutionInput {
     target: MultiDbExecutionTarget;
   };
   sourceOffset?: number;
+  syntaxDialect?: SqlExecutionSnapshot["syntaxDialect"];
   blockDangerousRedisCommands?: boolean;
   targetLabel?: string;
   /** Labels of every target in the batch, shown in the confirmation prompt. */
@@ -160,6 +192,12 @@ function firstQueryExecutionError(tab: Pick<QueryTab, "result" | "results">) {
   return results.find((result) => isQueryExecutionErrorResult(result));
 }
 
+function resultExecutionTimeMs(tab: Pick<QueryTab, "result" | "results">, fallbackMs: number): number {
+  const results = tab.results?.length ? tab.results : tab.result ? [tab.result] : [];
+  if (!results.length || results.some((result) => !Number.isFinite(result.execution_time_ms) || result.execution_time_ms < 0)) return fallbackMs;
+  return results.reduce((total, result) => total + result.execution_time_ms, 0);
+}
+
 export function useSqlExecution(deps: {
   activeTab: ComputedRef<QueryTab | undefined>;
   activeConnection: ComputedRef<ConnectionConfig | undefined>;
@@ -167,6 +205,7 @@ export function useSqlExecution(deps: {
   resolveExecutableSql?: (snapshot?: SqlExecutionSnapshot, tab?: QueryTab) => Promise<string>;
   activeOutputView: Ref<"result" | "graph" | "summary" | "explain" | "chart" | "messages" | "profile">;
   blockDangerousRedisCommands?: Ref<boolean>;
+  onMissingConnection?: (tabId?: string) => void;
   onMissingDatabase?: (tabId?: string) => void;
   requestDangerConfirmation?: (request: SqlExecutionDangerRequest) => Promise<boolean>;
   onExecutionStarted?: (editorViewportRequestId: number) => void;
@@ -190,6 +229,19 @@ export function useSqlExecution(deps: {
   const dangerSql = ref("");
   const pendingDangerSql = ref("");
   const showDangerDialog = ref(false);
+  const dangerDialogMode = ref<"confirm" | "ddl-blocked">("confirm");
+  const dangerBlockedOperations = ref<string[]>([]);
+  const showResultChangesDialog = ref(false);
+  let resolveResultChanges: ((confirmed: boolean) => void) | undefined;
+
+  function onResultChangesConfirm(confirmed: boolean) {
+    const resolve = resolveResultChanges;
+    resolveResultChanges = undefined;
+    showResultChangesDialog.value = false;
+    resolve?.(confirmed);
+  }
+  if (getCurrentScope()) onScopeDispose(() => onResultChangesConfirm(false));
+
   const suppressDangerConfirm = ref(false);
   const explainMode = ref<"explain" | "autotrace">("explain");
   const showSqlParameterDialog = ref(false);
@@ -201,14 +253,53 @@ export function useSqlExecution(deps: {
   const pendingDangerKind = ref<"sql" | "redis">("sql");
   const pendingDangerSourceOffset = ref<number | undefined>();
   const pendingOpenInNewResultTab = ref(false);
+  // Separate from the danger/redis parking's flag: the parameter dialog is
+  // modeless, so a dangerous run can park and settle while a parameter request
+  // is still pending, and each must keep its own new-result-tab intent.
+  const pendingSqlParameterOpenInNewResultTab = ref(false);
   const pendingSqlParameterEditorViewportRequestId = ref<number | undefined>();
   const pendingDangerEditorViewportRequestId = ref<number | undefined>();
   const pendingDangerTabId = ref<string | undefined>();
+  const pendingDangerSyntaxDialect = ref<SqlExecutionSnapshot["syntaxDialect"]>();
   const pendingSqlParameterTabId = ref<string | undefined>();
+  const pendingSqlParameterSyntaxDialect = ref<SqlExecutionSnapshot["syntaxDialect"]>();
+  const pendingDangerTimeoutSecsOverride = ref<number | undefined>();
+  const pendingSqlParameterTimeoutSecsOverride = ref<number | undefined>();
+  const pendingSqlParameterTarget = ref<SqlParameterRequestTarget | undefined>();
   let pendingSqlParameterContinuation: ((sql: string, sourceOffset?: number) => Promise<void> | void) | undefined;
 
   function cancelEditorViewportRequest(editorViewportRequestId?: number) {
     if (editorViewportRequestId !== undefined) deps.onExecutionCancelled?.(editorViewportRequestId);
+  }
+
+  function assessSqlDangerGuard(sql: string, connection?: ConnectionConfig): SqlDangerGuardDecision {
+    const databaseType = kingbaseSqlDatabaseType(connection) ?? effectiveDatabaseTypeForConnection(connection) ?? connection?.db_type;
+    return evaluateSqlDangerGuard(sql, {
+      databaseType,
+      confirmDangerousSqlExecution: settingsStore.editorSettings.confirmDangerousSqlExecution,
+      blockDdlExecution: settingsStore.editorSettings.blockDdlExecution,
+      isDangerousSql,
+    });
+  }
+
+  function formatBlockedDdlMessage(operations: readonly string[]): string {
+    return t("settings.ddlExecutionBlocked", { operation: operations.join(", ") });
+  }
+
+  function openDdlBlockedDialog(sql: string, operations: string[]) {
+    dangerSql.value = sql;
+    pendingDangerSql.value = "";
+    pendingDangerSourceOffset.value = undefined;
+    pendingDangerKind.value = "sql";
+    pendingOpenInNewResultTab.value = false;
+    pendingDangerEditorViewportRequestId.value = undefined;
+    pendingDangerTabId.value = undefined;
+    pendingDangerSyntaxDialect.value = undefined;
+    pendingDangerTimeoutSecsOverride.value = undefined;
+    suppressDangerConfirm.value = false;
+    dangerDialogMode.value = "ddl-blocked";
+    dangerBlockedOperations.value = [...operations];
+    showDangerDialog.value = true;
   }
 
   function resolveExecutionTab(tabId: string | undefined): QueryTab | undefined {
@@ -233,7 +324,11 @@ export function useSqlExecution(deps: {
 
   function resolveExecutionConnection(tabId: string | undefined): ConnectionConfig | undefined {
     const tab = resolveExecutionTab(tabId);
-    return (tab ? connectionStore.getConfig(tab.connectionId) : undefined) ?? deps.activeConnection.value;
+    if (tab) {
+      if (!tab.connectionId) return undefined;
+      return connectionStore.getConfig(tab.connectionId) ?? (tab.connectionId === deps.activeConnection.value?.id ? deps.activeConnection.value : undefined);
+    }
+    return deps.activeConnection.value;
   }
 
   function captureExecutionContext(tabId?: string): SqlExecutionContext | undefined {
@@ -246,15 +341,15 @@ export function useSqlExecution(deps: {
 
   async function resolvedExecutableSql(source: SqlExecutionOverride | undefined, context: SqlExecutionContext): Promise<{ sql: string; sourceOffset?: number; editorViewportRequestId?: number }> {
     const atSetEnabled = resolveSqlVariableSyntaxToggles(settingsStore.editorSettings.sqlVariableSyntaxOverrides, context.connection?.db_type, settingsStore.editorSettings.sqlVariableSubstitutionEnabled).atSet;
-    const databaseType = effectiveDatabaseTypeForConnection(context.connection) ?? context.connection?.db_type;
+    const databaseType = kingbaseSqlDatabaseType(context.connection) ?? effectiveDatabaseTypeForConnection(context.connection) ?? context.connection?.db_type;
     const expand = (sql: string, declarationSql?: string) => (atSetEnabled ? expandSqlVariables(sql, { declarationSql, databaseType }).sql : sql);
     if (typeof source === "string") return { sql: expand(source) };
 
     const resolved = deps.resolveExecutableSql ? await deps.resolveExecutableSql(source, resolveExecutionTab(context.tabId)) : isSqlExecutionSnapshot(source) ? resolveExecutableSql(source.fullSql, source.selectedSql, { cursorPos: source.cursorPos }) : deps.executableSql.value;
-    const declarationSql = isSqlExecutionSnapshot(source) ? source.fullSql.slice(0, source.selectionTo) : resolved;
+    const declarationSql = isSqlExecutionSnapshot(source) ? (source.disjointSelection ? `${source.fullSql.slice(0, source.selectionFrom)}\n${resolved}` : source.fullSql.slice(0, source.selectionTo)) : resolved;
     const sql = expand(resolved, declarationSql);
     const editorViewportRequestId = isSqlExecutionSnapshot(source) ? source.editorViewportRequestId : undefined;
-    if (!isSqlExecutionSnapshot(source) || !source.selectedSql.trim() || sql !== resolved) return { sql, editorViewportRequestId };
+    if (!isSqlExecutionSnapshot(source) || source.disjointSelection || !source.selectedSql.trim() || sql !== resolved) return { sql, editorViewportRequestId };
 
     const leadingWhitespace = source.selectedSql.length - source.selectedSql.trimStart().length;
     return { sql, sourceOffset: source.selectionFrom + leadingWhitespace, editorViewportRequestId };
@@ -290,13 +385,24 @@ export function useSqlExecution(deps: {
   }
 
   async function tryExecute(sqlOverride?: SqlExecutionOverride, options: SqlExecutionOptions = {}): Promise<SqlExecutionOutcome> {
+    const sourceTab = resolveExecutionTab(options.tabId);
+    if (sourceTab && isObjectDependencySection(sourceTab)) {
+      cancelEditorViewportRequest(options.editorViewportRequestId);
+      return notStarted("blocked", sourceTab.id);
+    }
     const context = captureExecutionContext(options.tabId);
     if (!context) {
       cancelEditorViewportRequest(options.editorViewportRequestId);
       return notStarted("no-tab", options.tabId);
     }
-    const { sql, sourceOffset, editorViewportRequestId } = await resolvedExecutableSql(sqlOverride, context);
-    const executionOptions = { ...options, editorViewportRequestId, tabId: context.tabId };
+    const { sql, sourceOffset, editorViewportRequestId: snapshotRequestId } = await resolvedExecutableSql(sqlOverride, context);
+    const editorViewportRequestId = snapshotRequestId ?? options.editorViewportRequestId;
+    const executionOptions = {
+      ...options,
+      editorViewportRequestId,
+      syntaxDialect: isSqlExecutionSnapshot(sqlOverride) ? sqlOverride.syntaxDialect : options.syntaxDialect,
+      tabId: context.tabId,
+    };
     if (!sql.trim()) {
       cancelEditorViewportRequest(editorViewportRequestId);
       return notStarted("empty-sql", context.tabId);
@@ -306,13 +412,43 @@ export function useSqlExecution(deps: {
       cancelEditorViewportRequest(editorViewportRequestId);
       return notStarted("no-tab", context.tabId);
     }
+    if (tab.isExecuting) {
+      cancelEditorViewportRequest(editorViewportRequestId);
+      return notStarted("busy", context.tabId);
+    }
+    if (requiresConnectionSelection(tab, context.connection)) {
+      deps.onMissingConnection?.(context.tabId);
+      cancelEditorViewportRequest(editorViewportRequestId);
+      return notStarted("no-connection", context.tabId);
+    }
     if (requiresDatabaseSelection(tab, context.connection, sql)) {
       deps.onMissingDatabase?.(context.tabId);
       cancelEditorViewportRequest(editorViewportRequestId);
       return notStarted("missing-database", context.tabId);
     }
-    if (supportsSqlTemplateParameters(context.connection, sql) && prepareSqlParameterDialog(sql, sourceOffset, executionOptions)) {
-      return deferred("parameters", context.tabId);
+    if (tab.objectSource?.objectType === "TRIGGER" && oracleTriggerReadOptions(effectiveDatabaseTypeForConnection(context.connection))) {
+      const guardDecision = assessSqlDangerGuard(sql, context.connection);
+      if (guardDecision.action === "block-ddl") {
+        openDdlBlockedDialog(sql, guardDecision.operations);
+        cancelEditorViewportRequest(editorViewportRequestId);
+        return notStarted("blocked", tab.id);
+      }
+      const previousResult = queryStore.oracleTriggerSourceState(tab.id)?.result;
+      const ok = await queryStore.runOracleTriggerSourceAction(tab.id, "replace", sql);
+      cancelEditorViewportRequest(editorViewportRequestId);
+      const state = queryStore.oracleTriggerSourceState(tab.id);
+      return ok || (state?.result !== previousResult && state?.result?.steps.some((step) => step.receipt !== undefined)) ? { status: "started", ok, tabId: tab.id, errorMessage: state?.error } : notStarted("blocked", tab.id);
+    }
+    if (supportsSqlTemplateParameters(context.connection, sql)) {
+      const parameterPrompt = prepareSqlParameterDialog(sql, sourceOffset, executionOptions);
+      if (parameterPrompt === "parked") {
+        return deferred("parameters", context.tabId);
+      }
+      if (parameterPrompt === "blocked") {
+        // Refused by the one-pending-request gate; prepare already toasted.
+        cancelEditorViewportRequest(editorViewportRequestId);
+        return notStarted("blocked", context.tabId);
+      }
     }
     return continueExecute(context, sql, sourceOffset, executionOptions);
   }
@@ -327,11 +463,17 @@ export function useSqlExecution(deps: {
       cancelEditorViewportRequest(options.editorViewportRequestId);
       return notStarted("no-tab", context.tabId);
     }
-    if (!(await ensureReadOnlyWriteAccess({ connection: context.connection, sql, source: t("production.sourceSqlEditor") }))) {
-      // The read-only unlock dialog was dismissed: the user saw UI, so the panel
-      // adds nothing (see aiSqlActionFeedback).
+    const dangerDecision = assessSqlDangerGuard(sql, context.connection);
+    if (dangerDecision.action === "block-ddl") {
+      openDdlBlockedDialog(sql, dangerDecision.operations);
       cancelEditorViewportRequest(options.editorViewportRequestId);
-      return notStarted("cancelled", context.tabId);
+      return notStarted("blocked", context.tabId);
+    }
+    if (!(await ensureReadOnlyWriteAccess({ connection: context.connection, sql, source: t("production.sourceSqlEditor") }))) {
+      // Compatibility denial is a policy block; ordinary unlock dismissal
+      // remains cancellation. The shared guard owns the denial notification.
+      cancelEditorViewportRequest(options.editorViewportRequestId);
+      return notStarted(mysqlDataCharsetEnabled(context.connection) ? "blocked" : "cancelled", context.tabId);
     }
     // Redis: block dangerous commands when toggle is on (scan entire batch for highest safety level)
     if (context.connection?.db_type === "redis" && deps.blockDangerousRedisCommands?.value !== false) {
@@ -363,7 +505,11 @@ export function useSqlExecution(deps: {
         pendingOpenInNewResultTab.value = options.openInNewResultTab === true;
         pendingDangerEditorViewportRequestId.value = options.editorViewportRequestId;
         pendingDangerTabId.value = context.tabId;
+        pendingDangerSyntaxDialect.value = options.syntaxDialect;
+        pendingDangerTimeoutSecsOverride.value = options.timeoutSecsOverride;
         suppressDangerConfirm.value = false;
+        dangerDialogMode.value = "confirm";
+        dangerBlockedOperations.value = [];
         showDangerDialog.value = true;
         // Parked on the Redis confirmation, not finished: `onDangerConfirm` reports
         // the real outcome.
@@ -386,7 +532,7 @@ export function useSqlExecution(deps: {
       cancelEditorViewportRequest(options.editorViewportRequestId);
       return notStarted("cancelled", context.tabId);
     }
-    if (isDangerousSql(sql, context.connection?.db_type) && settingsStore.editorSettings.confirmDangerousSqlExecution) {
+    if (dangerDecision.action === "confirm") {
       dangerSql.value = sql;
       pendingDangerSql.value = sql;
       pendingDangerKind.value = "sql";
@@ -394,7 +540,11 @@ export function useSqlExecution(deps: {
       pendingOpenInNewResultTab.value = options.openInNewResultTab === true;
       pendingDangerEditorViewportRequestId.value = options.editorViewportRequestId;
       pendingDangerTabId.value = context.tabId;
+      pendingDangerSyntaxDialect.value = options.syntaxDialect;
+      pendingDangerTimeoutSecsOverride.value = options.timeoutSecsOverride;
       suppressDangerConfirm.value = false;
+      dangerDialogMode.value = "confirm";
+      dangerBlockedOperations.value = [];
       showDangerDialog.value = true;
       // Parked on the danger confirmation; `onDangerConfirm` reports the outcome.
       return deferred("danger", context.tabId);
@@ -402,26 +552,51 @@ export function useSqlExecution(deps: {
     return doExecute(sql, sourceOffset, options);
   }
 
-  function prepareSqlParameterDialog(sql: string, sourceOffset?: number, options: SqlExecutionOptions = {}, continuation?: (sql: string, sourceOffset?: number) => Promise<void> | void): boolean {
+  /** True while the pending request's tab still points at the target it captured. */
+  function pendingSqlParameterTargetIntact(tabId: string | undefined, target: SqlParameterRequestTarget): boolean {
+    const tab = resolveExecutionTab(tabId);
+    if (!tab) return false;
+    return tab.connectionId === target.connectionId && tab.catalog === target.catalog && tab.database === target.database && tab.schema === target.schema;
+  }
+
+  function prepareSqlParameterDialog(sql: string, sourceOffset?: number, options: SqlExecutionOptions = {}, continuation?: (sql: string, sourceOffset?: number) => Promise<void> | void): SqlParameterPromptOutcome {
     const connection = resolveExecutionConnection(options.tabId);
     const databaseType = effectiveDatabaseTypeForConnection(connection) ?? connection?.db_type;
-    const toggles = resolveSqlVariableSyntaxToggles(settingsStore.editorSettings.sqlVariableSyntaxOverrides, databaseType, settingsStore.editorSettings.sqlVariableSubstitutionEnabled);
+    const tab = resolveExecutionTab(options.tabId);
+    const compatibilityMode = databaseType === "opengauss" ? (tab ? connectionStore.databaseCompatibilityMode(tab.connectionId, tab.database) : undefined) : databaseType === "kingbase" ? connection?.database_info?.compatibilityMode : undefined;
+    const toggles = resolveSqlVariableSyntaxToggles(settingsStore.editorSettings.sqlVariableSyntaxOverrides, databaseType, settingsStore.editorSettings.sqlVariableSubstitutionEnabled, compatibilityMode);
     const enabledSyntaxes = enabledSqlParameterSyntaxes(toggles);
-    const parameters = extractSqlParameterDescriptors(sql, { databaseType, enabledSyntaxes });
+    const parameterDatabaseType = kingbaseSqlDatabaseType(connection) ?? databaseType;
+    const parameters = extractSqlParameterDescriptors(sql, { databaseType: parameterDatabaseType, compatibilityMode, enabledSyntaxes });
     if (!parameters.length) {
-      return false;
+      return "skip";
+    }
+    // One pending parameter request at a time: the dialog is modeless, so
+    // Run/Explain stay available while parameters are pending, but a second
+    // parameterized run must not replace the parked SQL, values and
+    // continuation — it is refused, and the parked request stays the only
+    // pending one until the user executes or cancels it. Runs without
+    // parameters are unaffected: they never touch the parked request.
+    if (showSqlParameterDialog.value) {
+      toast(t("sqlParameters.requestPending"), 5000);
+      return "blocked";
     }
     sqlParameterSourceSql.value = sql;
     sqlParameterNames.value = parameters;
-    sqlParameterDatabaseType.value = databaseType;
+    sqlParameterDatabaseType.value = parameterDatabaseType;
     sqlParameterEnabledSyntaxes.value = enabledSyntaxes;
     pendingSourceOffset.value = sourceOffset;
-    pendingOpenInNewResultTab.value = options.openInNewResultTab === true;
+    pendingSqlParameterOpenInNewResultTab.value = options.openInNewResultTab === true;
     pendingSqlParameterEditorViewportRequestId.value = options.editorViewportRequestId;
-    pendingSqlParameterTabId.value = options.tabId;
+    pendingSqlParameterTabId.value = tab?.id ?? options.tabId;
+    pendingSqlParameterSyntaxDialect.value = options.syntaxDialect;
+    pendingSqlParameterTimeoutSecsOverride.value = options.timeoutSecsOverride;
+    // Capture the target the request started against; the drift watcher and
+    // the resume check keep the captured SQL from ever running elsewhere.
+    pendingSqlParameterTarget.value = tab ? { connectionId: tab.connectionId, catalog: tab.catalog, database: tab.database, schema: tab.schema } : undefined;
     pendingSqlParameterContinuation = continuation;
     showSqlParameterDialog.value = true;
-    return true;
+    return "parked";
   }
 
   async function prepareMultiExecute(onReady: (sql: string, sourceOffset?: number) => Promise<void> | void): Promise<boolean> {
@@ -431,8 +606,15 @@ export function useSqlExecution(deps: {
     }
     const { sql, sourceOffset } = await resolvedExecutableSql(undefined, context);
     if (!sql.trim()) return false;
-    if (supportsSqlTemplateParameters(context.connection, sql) && prepareSqlParameterDialog(sql, sourceOffset, { tabId: context.tabId }, onReady)) {
-      return true;
+    if (supportsSqlTemplateParameters(context.connection, sql)) {
+      const parameterPrompt = prepareSqlParameterDialog(sql, sourceOffset, { tabId: context.tabId, syntaxDialect: context.connection ? codeMirrorSqlDialectForConnection(context.connection) : undefined }, onReady);
+      if (parameterPrompt === "parked") {
+        return true;
+      }
+      if (parameterPrompt === "blocked") {
+        // Refused by the one-pending-request gate; prepare already toasted.
+        return false;
+      }
     }
     await onReady(sql, sourceOffset);
     return false;
@@ -454,6 +636,32 @@ export function useSqlExecution(deps: {
     queryStore.setActiveResultIndex(executionTabId, sqlServerDataResultIndex !== undefined && sqlServerDataResultIndex >= 0 ? sqlServerDataResultIndex : sqlServerMessageResultIndex);
   }
 
+  async function confirmReplaceResultGroupChanges(tab: QueryTab, options: { allowPrompt?: boolean } = {}): Promise<"proceed" | "cancelled" | "busy"> {
+    if (showResultChangesDialog.value) return "busy";
+    const gridKey = resultGridInstanceKey(tab);
+    const previousResult = tab.result;
+    const previousResults = tab.results;
+    const state = tabResultGroupPendingChangesState(tab);
+    if (options.allowPrompt === false) return state ? "busy" : "proceed";
+    if (state === "saving") {
+      toast(t("grid.queryWhileSaving"), 5000);
+      return "busy";
+    }
+    if (state === "pending") {
+      const confirmed = await new Promise<boolean>((resolve) => {
+        resolveResultChanges = resolve;
+        showResultChangesDialog.value = true;
+      });
+      if (!confirmed || resolveExecutionTab(tab.id) !== tab || resultGridInstanceKey(tab) !== gridKey || tab.result !== previousResult || tab.results !== previousResults) {
+        return "cancelled";
+      }
+      if (tab.isExecuting || tabResultGroupPendingChangesState(tab) === "saving") {
+        return "busy";
+      }
+    }
+    return "proceed";
+  }
+
   async function doExecute(sql?: string, sourceOffset?: number, options: SqlExecutionOptions = {}): Promise<SqlExecutionOutcome> {
     if (sql === undefined) {
       const context = captureExecutionContext(options.tabId);
@@ -473,19 +681,45 @@ export function useSqlExecution(deps: {
       cancelEditorViewportRequest(options.editorViewportRequestId);
       return notStarted("no-tab", executionTabId);
     }
-    const executionConnection = connectionStore.getConfig(tab.connectionId) ?? deps.activeConnection.value;
+    const executionConnection = tab.connectionId ? (connectionStore.getConfig(tab.connectionId) ?? (tab.connectionId === deps.activeConnection.value?.id ? deps.activeConnection.value : undefined)) : undefined;
     const executionDatabaseType = executionConnection?.db_type;
+    if (requiresConnectionSelection(tab, executionConnection)) {
+      deps.onMissingConnection?.(executionTabId);
+      cancelEditorViewportRequest(options.editorViewportRequestId);
+      return notStarted("no-connection", executionTabId);
+    }
     if (requiresDatabaseSelection(tab, executionConnection, sql)) {
       deps.onMissingDatabase?.(executionTabId);
       cancelEditorViewportRequest(options.editorViewportRequestId);
       return notStarted("missing-database", executionTabId);
     }
-    const statementCount = splitSqlStatementRanges(sql, executionDatabaseType, sqlStatementParameterOptionsForCompatibility(executionDatabaseType, executionDatabaseType === "opengauss" ? connectionStore.databaseCompatibilityMode(tab.connectionId, tab.database) : undefined)).length;
+    const guardDecision = assessSqlDangerGuard(sql, executionConnection);
+    if (guardDecision.action === "block-ddl") {
+      openDdlBlockedDialog(sql, guardDecision.operations);
+      cancelEditorViewportRequest(options.editorViewportRequestId);
+      return notStarted("blocked", executionTabId);
+    }
+    if (options.openInNewResultTab !== true) {
+      const guardOutcome = await confirmReplaceResultGroupChanges(tab);
+      if (guardOutcome !== "proceed") {
+        cancelEditorViewportRequest(options.editorViewportRequestId);
+        return notStarted(guardOutcome, executionTabId);
+      }
+    }
+    const sqlStatementParameterOptions = {
+      ...sqlStatementParameterOptionsForCompatibility(executionDatabaseType, executionDatabaseType === "opengauss" ? connectionStore.databaseCompatibilityMode(tab.connectionId, tab.database) : executionDatabaseType === "kingbase" ? executionConnection?.database_info?.compatibilityMode : undefined),
+      syntaxDialect: options.syntaxDialect,
+    };
+    const statementCount = splitSqlStatementRanges(sql, executionDatabaseType, sqlStatementParameterOptions).length;
     const redisConsoleSelected = executionDatabaseType === "redis" && tab.uiState?.redisResultViewMode === "console";
+    // A single write/DDL statement has no result grid to show while it runs, so
+    // it starts on the summary tab where the in-flight status is rendered
+    // instead of leaving an empty data grid up (issue #12283).
+    const autoSummaryWhileRunning = statementCount === 1 && !redisConsoleSelected && executionDatabaseType !== "redis" && statementRunsWithoutResultGrid(sql);
     // Output-view switching belongs to the tab the user is looking at — both
     // when the query starts and when it finishes.
     if (deps.activeTab.value?.id === executionTabId) {
-      deps.activeOutputView.value = redisConsoleSelected ? "result" : statementCount > 1 ? settingsStore.editorSettings.multiStatementDefaultView : "result";
+      deps.activeOutputView.value = redisConsoleSelected ? "result" : statementCount > 1 ? settingsStore.editorSettings.multiStatementDefaultView : autoSummaryWhileRunning ? "summary" : "result";
     }
     updateExecutionTabUiState(tab, { autoSwitchedToMessagesDuringExecution: false });
     const connName = executionConnection?.name || "";
@@ -496,6 +730,8 @@ export function useSqlExecution(deps: {
       ...(isRedis ? { skipRedisSafetyCheck: deps.blockDangerousRedisCommands?.value === false } : {}),
       ...(sourceOffset !== undefined ? { sourceOffset } : {}),
       ...(options.openInNewResultTab ? { openInNewResultTab: true } : {}),
+      ...(options.syntaxDialect ? { syntaxDialect: options.syntaxDialect } : {}),
+      ...(options.timeoutSecsOverride !== undefined ? { timeoutSecsOverride: options.timeoutSecsOverride } : {}),
       ...(options.editorViewportRequestId !== undefined ? { onExecutionStarted: () => deps.onExecutionStarted?.(options.editorViewportRequestId!) } : {}),
     });
     if (producedResult === false) {
@@ -535,6 +771,10 @@ export function useSqlExecution(deps: {
           deps.activeOutputView.value = targetView;
         }
       }
+    } else if (executionTabStillActive && autoSummaryWhileRunning && deps.activeOutputView.value === "summary" && ((currentTab.result?.columns.length ?? 0) > 0 || currentTab.results?.some((result) => result.columns.length > 0))) {
+      // `INSERT ... RETURNING` and siblings do return a grid even though their
+      // leading keyword normally means "no result set"; show it once it lands.
+      deps.activeOutputView.value = "result";
     }
     updateExecutionTabUiState(currentTab, { autoSwitchedToMessagesDuringExecution: false });
     const elapsed = Date.now() - start;
@@ -545,7 +785,7 @@ export function useSqlExecution(deps: {
       connection_name: connName,
       database: currentTab.database,
       sql,
-      execution_time_ms: elapsed,
+      execution_time_ms: resultExecutionTimeMs(currentTab, elapsed),
       success,
       error: failure ? (failure.error ? translateBackendError(t, failure.error, failure.rows?.[0]?.[0]) : String(failure.rows?.[0]?.[0] ?? "")) : undefined,
       activity_kind: classifySqlActivityKind(sql),
@@ -608,8 +848,18 @@ export function useSqlExecution(deps: {
     const tabCancelRequested = (count: number) => (tab.cancelRequestCount ?? 0) !== count;
     if (cancelRequested()) return finish({ status: "cancelled" });
     if (!sql.trim()) return finish({ status: "failed", errorMessage: t("explain.emptySql") });
+    const dangerDecision = assessSqlDangerGuard(sql, connection);
+    if (dangerDecision.action === "block-ddl") {
+      const blockedDdlMessage = formatBlockedDdlMessage(dangerDecision.operations);
+      toast(blockedDdlMessage, 5000);
+      return finish({ status: "skipped", errorMessage: blockedDdlMessage });
+    }
     if (!(await ensureReadOnlyWriteAccess({ connection, sql, source: t("production.sourceMultiDbSql") }))) {
-      return finish({ status: "skipped", errorMessage: t("dangerDialog.cancel") });
+      return finish({ status: "skipped", errorMessage: t(mysqlDataCharsetEnabled(connection) ? "connection.mysqlDataCharsetWriteBlocked" : "dangerDialog.cancel") });
+    }
+    if (requiresConnectionSelection(executionTab, connection)) {
+      deps.onMissingConnection?.(executionTab.id);
+      return finish({ status: "failed", errorMessage: t("editor.selectConnectionRequired") });
     }
     if (requiresDatabaseSelection(executionTab, connection, sql)) {
       return finish({ status: "failed", errorMessage: t("editor.selectDatabaseRequired") });
@@ -643,6 +893,7 @@ export function useSqlExecution(deps: {
             targetLabel,
             targets: input.batchTargetLabels,
             databaseType: connection.db_type,
+            syntaxDialect: input.syntaxDialect,
             scopeId: input.scopeId,
           }),
         );
@@ -667,7 +918,7 @@ export function useSqlExecution(deps: {
       if (!confirmed) return finish({ status: "skipped", errorMessage: t("dangerDialog.cancel") });
     }
 
-    if (isDangerousSql(sql, connection.db_type) && settingsStore.editorSettings.confirmDangerousSqlExecution) {
+    if (dangerDecision.action === "confirm") {
       const confirmed = await waitForConfirmation(() =>
         deps.requestDangerConfirmation?.({
           sql,
@@ -677,6 +928,7 @@ export function useSqlExecution(deps: {
           targetLabel,
           targets: input.batchTargetLabels,
           databaseType: connection.db_type,
+          syntaxDialect: input.syntaxDialect,
           scopeId: input.scopeId,
         }),
       );
@@ -777,12 +1029,14 @@ export function useSqlExecution(deps: {
         // expired-session replay, or per-statement retry is allowed for this batch.
         const maxRows = agentProtocolQueryResultMaxRows(effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows));
         const databaseType = effectiveDatabaseTypeForConnection(connection);
-        const compatibility = databaseType === "opengauss" ? connectionStore.databaseCompatibilityMode(executionTab.connectionId, executionTab.database) : undefined;
-        const statements = splitSqlStatementRanges(sql, databaseType, sqlStatementParameterOptionsForCompatibility(databaseType, compatibility));
+        const compatibility = databaseType === "opengauss" ? connectionStore.databaseCompatibilityMode(executionTab.connectionId, executionTab.database) : databaseType === "kingbase" ? connection?.database_info?.compatibilityMode : undefined;
+        const statements = splitSqlStatementRanges(sql, databaseType, { ...sqlStatementParameterOptionsForCompatibility(databaseType, compatibility), syntaxDialect: input.syntaxDialect });
         const results: NonNullable<QueryTab["results"]> = [];
         for (const [statementIndex, statement] of (statements.length ? statements : [{ sql, from: 0, to: sql.length }]).entries()) {
           if (cancelRequested()) return await failedManualResult("cancelled");
-          const statementResults = await api.executeInManualTransaction(manualSessionId, statement.sql, executionTab.database, executionTab.schema, maxRows);
+          const statementResults = await (shouldReportOracleCompilationErrors(databaseType, statement.sql)
+            ? api.executeInManualTransaction(manualSessionId, statement.sql, executionTab.database, executionTab.schema, maxRows, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true)
+            : api.executeInManualTransaction(manualSessionId, statement.sql, executionTab.database, executionTab.schema, maxRows));
           results.push(
             ...statementResults.map((result) => ({
               ...result,
@@ -798,17 +1052,20 @@ export function useSqlExecution(deps: {
         worker.result = results[0];
         worker.resultBaseSql = sql;
         worker.lastExecutedSql = sql;
-      } else
+      } else {
+        const multiSourceLimit = Math.min(MULTI_SOURCE_MAX_ROWS_PER_SOURCE, effectiveQueryResultMaxRows(settingsStore.editorSettings.queryResultMaxRowsEnabled, settingsStore.editorSettings.queryResultMaxRows) ?? MULTI_SOURCE_MAX_ROWS_PER_SOURCE);
         await queryStore.executeTabSql(executionTabId, sql, {
           resultBaseSql: sql,
           // A multi-database run is read to be inspected and exported as one
           // merged table, so every source fetches a real body of rows instead of
           // the editor's first page. The user's own result-row limit still wins.
-          pagination: { limit: MULTI_SOURCE_MAX_ROWS_PER_SOURCE, offset: 0 },
+          pagination: { limit: multiSourceLimit, offset: 0 },
           ...(input.targetContext ? { targetContext: input.targetContext } : {}),
           ...(sourceOffset !== undefined ? { sourceOffset } : {}),
+          ...(input.syntaxDialect ? { syntaxDialect: input.syntaxDialect } : {}),
           ...(connection.db_type === "redis" ? { skipRedisSafetyCheck: !blockRedisCommands } : {}),
         });
+      }
       const latest = queryStore.getExecutionTab(executionTabId) ?? tab;
       if (cancelRequested() || tabCancelRequested(cancelRequestCount)) {
         return await failedManualResult("cancelled");
@@ -823,7 +1080,7 @@ export function useSqlExecution(deps: {
       const mergeResult = snapshotResultForMerge(latest.result);
       const resultStatus = success ? (input.manualTransaction ? "pending_commit" : "success") : "failed";
       recordedRunId = captureWorkerResult(resultStatus, errorMessage);
-      const executionDuration = elapsedMs();
+      const executionDuration = resultExecutionTimeMs(latest, elapsedMs());
       const recordOutcome = async () => {
         await historyStore.add({
           connection_id: executionTab.connectionId,
@@ -888,7 +1145,13 @@ export function useSqlExecution(deps: {
     pendingDangerKind.value = "sql";
     pendingOpenInNewResultTab.value = false;
     pendingDangerTabId.value = tabId;
+    const tab = resolveExecutionTab(tabId);
+    const connection = tab ? connectionStore.getConfig(tab.connectionId) : undefined;
+    pendingDangerSyntaxDialect.value = connection ? codeMirrorSqlDialectForConnection(connection) : undefined;
+    pendingDangerTimeoutSecsOverride.value = undefined;
     suppressDangerConfirm.value = false;
+    dangerDialogMode.value = "confirm";
+    dangerBlockedOperations.value = [];
     showDangerDialog.value = true;
   }
 
@@ -938,36 +1201,57 @@ export function useSqlExecution(deps: {
   }
 
   async function tryExplain(sqlOverride?: SqlExecutionOverride, options: SqlExecutionOptions = {}) {
+    const sourceTab = resolveExecutionTab(options.tabId);
+    if (sourceTab && isObjectDependencySection(sourceTab)) return;
     const context = captureExecutionContext(options.tabId);
     if (!context) {
       return;
     }
     const { sql, sourceOffset } = await resolvedExecutableSql(sqlOverride, context);
+    const tab = resolveExecutionTab(context.tabId);
+    if (!tab) {
+      return;
+    }
+    if (requiresConnectionSelection(tab, context.connection)) {
+      deps.onMissingConnection?.(context.tabId);
+      return;
+    }
     if (!sql.trim()) {
       toast(t("explain.emptySql"));
       return;
     }
     // Resolve SQL template variables exactly like tryExecute so EXPLAIN never runs the raw
     // placeholders (e.g. `EXPLAIN (FORMAT JSON) SELECT :var;` fails on PostgreSQL).
-    if (supportsSqlTemplateParameters(context.connection, sql) && prepareSqlParameterDialog(sql, sourceOffset, { tabId: context.tabId }, (resolvedSql) => runExplain(resolvedSql, context))) {
-      return;
+    if (supportsSqlTemplateParameters(context.connection, sql)) {
+      const parameterPrompt = prepareSqlParameterDialog(sql, sourceOffset, { tabId: context.tabId, syntaxDialect: context.connection ? codeMirrorSqlDialectForConnection(context.connection) : undefined }, (resolvedSql) => runExplain(resolvedSql, context));
+      // "parked": waiting on the dialog; "blocked": the one-pending-request
+      // gate refused it and prepare already toasted. Either way, no explain now.
+      if (parameterPrompt !== "skip") return;
     }
     await runExplain(sql, context);
   }
 
   async function onDangerConfirm() {
+    if (dangerDialogMode.value === "ddl-blocked") {
+      showDangerDialog.value = false;
+      return;
+    }
     const sql = pendingDangerSql.value;
     const sourceOffset = pendingDangerSourceOffset.value;
     const kind = pendingDangerKind.value;
     const openInNewResultTab = pendingOpenInNewResultTab.value;
     const editorViewportRequestId = pendingDangerEditorViewportRequestId.value;
+    const syntaxDialect = pendingDangerSyntaxDialect.value;
     const tabId = pendingDangerTabId.value;
+    const timeoutSecsOverride = pendingDangerTimeoutSecsOverride.value;
     pendingDangerSql.value = "";
     pendingDangerSourceOffset.value = undefined;
     pendingDangerKind.value = "sql";
     pendingOpenInNewResultTab.value = false;
     pendingDangerEditorViewportRequestId.value = undefined;
     pendingDangerTabId.value = undefined;
+    pendingDangerSyntaxDialect.value = undefined;
+    pendingDangerTimeoutSecsOverride.value = undefined;
     if (suppressDangerConfirm.value && kind === "sql") {
       settingsStore.updateEditorSettings({ confirmDangerousSqlExecution: false });
     }
@@ -978,22 +1262,41 @@ export function useSqlExecution(deps: {
       return;
     }
     const connection = connectionStore.getConfig(tab.connectionId);
+    const guardDecision = assessSqlDangerGuard(sql, connection);
+    if (guardDecision.action === "block-ddl") {
+      openDdlBlockedDialog(sql, guardDecision.operations);
+      cancelEditorViewportRequest(editorViewportRequestId);
+      reportDeferredExecution(notStarted("blocked", tab.id));
+      return;
+    }
     if (!(await ensureReadOnlyWriteAccess({ connection, sql, source: t("production.sourceSqlEditor") }))) {
       cancelEditorViewportRequest(editorViewportRequestId);
-      reportDeferredExecution(notStarted("cancelled", tab.id));
+      reportDeferredExecution(notStarted(mysqlDataCharsetEnabled(connection) ? "blocked" : "cancelled", tab.id));
       return;
     }
     try {
-      reportDeferredExecution(await doExecute(sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, tabId: tab.id }));
+      reportDeferredExecution(await doExecute(sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, syntaxDialect, tabId: tab.id, ...(timeoutSecsOverride !== undefined ? { timeoutSecsOverride } : {}) }));
     } catch (error) {
       reportDeferredExecutionFailure(error, tab.id);
     }
   }
 
   async function onSqlParametersConfirm(sql: string) {
-    const openInNewResultTab = pendingOpenInNewResultTab.value;
+    const openInNewResultTab = pendingSqlParameterOpenInNewResultTab.value;
     const editorViewportRequestId = pendingSqlParameterEditorViewportRequestId.value;
+    const syntaxDialect = pendingSqlParameterSyntaxDialect.value;
     const tabId = pendingSqlParameterTabId.value;
+    const timeoutSecsOverride = pendingSqlParameterTimeoutSecsOverride.value;
+    // Backstop for the drift watcher below: even if the target change and this
+    // Execute click land in the same tick, the captured SQL must not run
+    // against a target that differs from the one the request started on. The
+    // pending state is left in place on purpose so the dismissal watcher
+    // settles the request as cancelled and releases its viewport request.
+    if (pendingSqlParameterTarget.value && !pendingSqlParameterTargetIntact(tabId, pendingSqlParameterTarget.value)) {
+      toast(t("sqlParameters.targetChanged"), 5000);
+      showSqlParameterDialog.value = false;
+      return;
+    }
     showSqlParameterDialog.value = false;
     sqlParameterSourceSql.value = "";
     sqlParameterNames.value = [];
@@ -1001,9 +1304,12 @@ export function useSqlExecution(deps: {
     sqlParameterEnabledSyntaxes.value = [];
     const sourceOffset = pendingSourceOffset.value;
     pendingSourceOffset.value = undefined;
-    pendingOpenInNewResultTab.value = false;
+    pendingSqlParameterOpenInNewResultTab.value = false;
     pendingSqlParameterEditorViewportRequestId.value = undefined;
     pendingSqlParameterTabId.value = undefined;
+    pendingSqlParameterSyntaxDialect.value = undefined;
+    pendingSqlParameterTimeoutSecsOverride.value = undefined;
+    pendingSqlParameterTarget.value = undefined;
     const continuation = pendingSqlParameterContinuation;
     pendingSqlParameterContinuation = undefined;
     if (continuation) {
@@ -1016,7 +1322,7 @@ export function useSqlExecution(deps: {
       return;
     }
     try {
-      reportDeferredExecution(await continueExecute(context, sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, tabId: context.tabId }));
+      reportDeferredExecution(await continueExecute(context, sql, sourceOffset, { openInNewResultTab, editorViewportRequestId, syntaxDialect, tabId: context.tabId, ...(timeoutSecsOverride !== undefined ? { timeoutSecsOverride } : {}) }));
     } catch (error) {
       reportDeferredExecutionFailure(error, context.tabId);
     }
@@ -1035,13 +1341,37 @@ export function useSqlExecution(deps: {
     sqlParameterDatabaseType.value = undefined;
     sqlParameterEnabledSyntaxes.value = [];
     pendingSourceOffset.value = undefined;
-    pendingOpenInNewResultTab.value = false;
+    pendingSqlParameterOpenInNewResultTab.value = false;
     pendingSqlParameterEditorViewportRequestId.value = undefined;
     pendingSqlParameterTabId.value = undefined;
+    pendingSqlParameterSyntaxDialect.value = undefined;
+    pendingSqlParameterTimeoutSecsOverride.value = undefined;
+    pendingSqlParameterTarget.value = undefined;
     pendingSqlParameterContinuation = undefined;
     cancelEditorViewportRequest(editorViewportRequestId);
     if (abandonedTabId) reportDeferredExecution(notStarted("cancelled", abandonedTabId));
   });
+
+  // Modeless parameter dialog: the tab's execution target can change while a
+  // request is parked on it (sidebar database/catalog picker, a `USE` statement
+  // from a second run, a connection rebind). Closing the dialog on drift makes
+  // the dismissal watcher above settle the request as cancelled — the captured
+  // SQL never executes against a target the user did not see when the request
+  // started. `onSqlParametersConfirm` re-checks at resume in case the drift and
+  // the Execute click land in the same tick.
+  watch(
+    () => {
+      if (!showSqlParameterDialog.value) return false;
+      const target = pendingSqlParameterTarget.value;
+      if (!target) return false;
+      return !pendingSqlParameterTargetIntact(pendingSqlParameterTabId.value, target);
+    },
+    (drifted) => {
+      if (!drifted) return;
+      toast(t("sqlParameters.targetChanged"), 5000);
+      showSqlParameterDialog.value = false;
+    },
+  );
 
   watch(showDangerDialog, (open) => {
     if (open) return;
@@ -1055,13 +1385,21 @@ export function useSqlExecution(deps: {
     pendingOpenInNewResultTab.value = false;
     pendingDangerEditorViewportRequestId.value = undefined;
     pendingDangerTabId.value = undefined;
+    pendingDangerSyntaxDialect.value = undefined;
     suppressDangerConfirm.value = false;
+    dangerDialogMode.value = "confirm";
+    dangerBlockedOperations.value = [];
     cancelEditorViewportRequest(editorViewportRequestId);
     if (abandonedTabId) reportDeferredExecution(notStarted("cancelled", abandonedTabId));
   });
 
   return {
     dangerSql,
+    dangerDialogMode,
+    dangerBlockedOperations,
+    showResultChangesDialog,
+    onResultChangesConfirm,
+    confirmReplaceResultGroupChanges,
     pendingDangerSql,
     showDangerDialog,
     suppressDangerConfirm,
@@ -1070,6 +1408,7 @@ export function useSqlExecution(deps: {
     doExecute,
     cancelActiveExecution,
     requestDangerConfirmation,
+    openDdlBlockedDialog,
     tryExplain,
     onDangerConfirm,
     showSqlParameterDialog,
@@ -1089,6 +1428,11 @@ export function supportsSqlTemplateParameters(connection: Pick<ConnectionConfig,
   if (connection.db_type === "meilisearch" || connection.db_type === "solr" || connection.db_type === "couchdb") return false;
   if (connection.db_type === "elasticsearch" || connection.db_type === "easysearch") return !isElasticsearchRestRequestText(sql);
   return connection.db_type !== "redis" && connection.db_type !== "mongodb" && connection.db_type !== "victoriametrics" && connection.db_type !== "salesforce";
+}
+
+export function requiresConnectionSelection(tab: QueryTab, connection: ConnectionConfig | undefined): boolean {
+  if (tab.mode !== "query") return false;
+  return !connection;
 }
 
 export function requiresDatabaseSelection(tab: QueryTab, connection: ConnectionConfig | undefined, _sql = ""): boolean {

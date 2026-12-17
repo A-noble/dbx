@@ -11,6 +11,9 @@ import com.dbx.agent.ExecuteQueryOptions;
 import com.dbx.agent.MetadataListConstraints;
 import com.dbx.agent.ObjectInfo;
 import com.dbx.agent.ObjectSource;
+import com.dbx.agent.JsonRpcServer;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.dbx.agent.QueryPageOptions;
 import com.dbx.agent.QueryPageResult;
 import com.dbx.agent.QueryResult;
@@ -1277,6 +1280,50 @@ class OceanBaseOracleAgentTest {
     }
 
     @Test
+    void strictPackageSourceReportsActualFallbackOriginWithoutChangingOrdinaryResponses() throws Exception {
+        Method request = JsonRpcServer.class.getDeclaredMethod("handleRequest", String.class);
+        request.setAccessible(true);
+        for (boolean fallback : new boolean[]{false, true}) {
+            for (boolean strict : new boolean[]{false, true}) {
+                OceanBaseOracleAgent agent = new OceanBaseOracleAgent();
+                ResultSet rows = resultSet(new String[]{fallback ? "DDL" : "TEXT"}, new Object[][]{
+                    {fallback ? "CREATE OR REPLACE PACKAGE BODY APP.P AS END;" : "PACKAGE BODY P AS END;"}
+                });
+                TestSupport.setPrivateConnection(agent, fallback
+                    ? objectSourceFallbackConnection(new ArrayList<>(), new ArrayList<>(), rows)
+                    : objectSourceConnection(new ArrayList<>(), new ArrayList<>(), rows));
+                String response = (String) request.invoke(new JsonRpcServer(agent),
+                    "{\"id\":1,\"method\":\"get_object_source\",\"params\":{\"schema\":\"APP\",\"name\":\"P\",\"object_type\":\"PACKAGE_BODY\",\"include_source_origin\":" + strict + "}}");
+                JsonObject envelope = JsonParser.parseString(response).getAsJsonObject();
+                Assertions.assertFalse(envelope.has("error"), response);
+                JsonObject result = envelope.getAsJsonObject("result");
+                if (strict) {
+                    Assertions.assertTrue(result.has("source_origin"), response);
+                    Assertions.assertEquals(fallback ? "oracle-metadata" : "oceanbase-dictionary", result.get("source_origin").getAsString());
+                } else {
+                    Assertions.assertFalse(result.has("source_origin"), response);
+                }
+            }
+        }
+    }
+
+    @Test
+    void strictSpecificationMetadataFallbackRequestsOnlyTheSpecification() throws Exception {
+        Method request = JsonRpcServer.class.getDeclaredMethod("handleRequest", String.class);
+        request.setAccessible(true);
+        for (boolean strict : new boolean[]{false, true}) {
+            List<String> params = new ArrayList<>();
+            OceanBaseOracleAgent agent = new OceanBaseOracleAgent();
+            TestSupport.setPrivateConnection(agent, objectSourceFallbackConnection(new ArrayList<>(), params,
+                resultSet(new String[]{"DDL"}, new Object[][]{{"CREATE OR REPLACE PACKAGE APP.P AS END;"}})));
+            String response = (String) request.invoke(new JsonRpcServer(agent),
+                "{\"id\":1,\"method\":\"get_object_source\",\"params\":{\"schema\":\"APP\",\"name\":\"P\",\"object_type\":\"PACKAGE\",\"include_source_origin\":" + strict + "}}");
+            Assertions.assertFalse(JsonParser.parseString(response).getAsJsonObject().has("error"), response);
+            Assertions.assertEquals(List.of("APP", "P", "PACKAGE", strict ? "PACKAGE_SPEC" : "PACKAGE", "P", "APP"), params);
+        }
+    }
+
+    @Test
     void synonymSourcePreservesOwnersQuotedNamesAndRemoteLinkDomains() {
         for (String owner : List.of("Mixed.Owner", "PUBLIC")) {
             List<String> sql = new ArrayList<>();
@@ -1647,6 +1694,46 @@ class OceanBaseOracleAgentTest {
     }
 
     @Test
+    void tableDdlKeepsTableWhenAnIndexDdlIsEmpty() {
+        var agent = new OceanBaseOracleAgent();
+        String nativeIndex = "CREATE INDEX \"APP\".\"IX_OK\" ON \"APP\".\"T\"(\"ID\");";
+        TestSupport.setPrivateConnection(agent, preparedConnection(new ArrayList<>(),
+            resultSet(new String[]{"DDL"}, new Object[][]{{"CREATE TABLE \"T\" (\"ID\" NUMBER, \"NAME\" VARCHAR2(100))"}}),
+            resultSet(new String[]{"INDEX_NAME"}, new Object[][]{{"IX\nFUNC"}, {"IX_OK"}}),
+            resultSet(new String[]{"DDL"}, new Object[][]{{" "}}),
+            resultSet(new String[]{"DDL"}, new Object[][]{{nativeIndex}}),
+            resultSet(new String[]{"COMMENTS"}, new Object[][]{{null}}),
+            resultSet(new String[]{"COLUMN_NAME", "COMMENTS"}, new Object[][]{}),
+            resultSet(new String[]{"GRANTEE", "PRIVILEGE", "GRANTABLE"}, new Object[][]{}),
+            resultSet(new String[]{"GRANTEE", "COLUMN_NAME", "PRIVILEGE", "GRANTABLE"}, new Object[][]{})
+        ));
+        String ddl = agent.getTableDdl("APP", "T");
+        Assertions.assertTrue(ddl.contains("CREATE TABLE \"APP\".\"T\""), ddl);
+        Assertions.assertTrue(ddl.contains(nativeIndex), ddl);
+        Assertions.assertFalse(ddl.contains("IX\nFUNC"), ddl);
+        Assertions.assertTrue(ddl.contains("-- WARNING: DDL for index \"APP\".\"IX FUNC\" could not be retrieved; this script is incomplete."), ddl);
+    }
+
+    @Test
+    void tableDdlKeepsTableWhenAnIndexDdlQueryFails() {
+        var agent = new OceanBaseOracleAgent();
+        String nativeIndex = "CREATE INDEX \"APP\".\"IX_OK\" ON \"APP\".\"T\"(\"ID\");";
+        TestSupport.setPrivateConnection(agent, indexDdlFailingConnection(new ArrayList<>(), "IX_FUNC",
+            resultSet(new String[]{"DDL"}, new Object[][]{{"CREATE TABLE \"T\" (\"ID\" NUMBER, \"NAME\" VARCHAR2(100))"}}),
+            resultSet(new String[]{"INDEX_NAME"}, new Object[][]{{"IX_FUNC"}, {"IX_OK"}}),
+            resultSet(new String[]{"DDL"}, new Object[][]{{nativeIndex}}),
+            resultSet(new String[]{"COMMENTS"}, new Object[][]{{null}}),
+            resultSet(new String[]{"COLUMN_NAME", "COMMENTS"}, new Object[][]{}),
+            resultSet(new String[]{"GRANTEE", "PRIVILEGE", "GRANTABLE"}, new Object[][]{}),
+            resultSet(new String[]{"GRANTEE", "COLUMN_NAME", "PRIVILEGE", "GRANTABLE"}, new Object[][]{})
+        ));
+        String ddl = agent.getTableDdl("APP", "T");
+        Assertions.assertTrue(ddl.contains("CREATE TABLE \"APP\".\"T\""), ddl);
+        Assertions.assertTrue(ddl.contains(nativeIndex), ddl);
+        Assertions.assertTrue(ddl.contains("-- WARNING: DDL for index \"APP\".\"IX_FUNC\" could not be retrieved; this script is incomplete."), ddl);
+    }
+
+    @Test
     void emptyMetadataDdlFailsInsteadOfReturningAnIncompleteTable() {
         var agent = new OceanBaseOracleAgent();
         TestSupport.setPrivateConnection(agent, preparedConnection(new ArrayList<>(),
@@ -1757,6 +1844,44 @@ class OceanBaseOracleAgentTest {
         return proxy(Connection.class, (method, args) -> {
             if ("prepareStatement".equals(method.getName())) {
                 sql.add(String.valueOf(args[0]));
+                return statement;
+            }
+            if ("isClosed".equals(method.getName())) {
+                return false;
+            }
+            return defaultValue(method.getReturnType());
+        });
+    }
+
+    private static Connection indexDdlFailingConnection(List<String> sql, String failingIndex, ResultSet... resultSets) {
+        int[] resultSetIndex = {0};
+        return proxy(Connection.class, (method, args) -> {
+            if ("prepareStatement".equals(method.getName())) {
+                String statementSql = String.valueOf(args[0]);
+                sql.add(statementSql);
+                List<String> params = new ArrayList<>();
+                PreparedStatement statement = proxy(PreparedStatement.class, (statementMethod, statementArgs) -> {
+                    if ("executeQuery".equals(statementMethod.getName())) {
+                        if (statementSql.contains("DBMS_METADATA.GET_DDL")
+                            && params.size() >= 2
+                            && "INDEX".equals(params.get(0))
+                            && failingIndex.equals(params.get(1))) {
+                            throw new SQLException("index DDL unavailable");
+                        }
+                        int current = Math.min(resultSetIndex[0], resultSets.length - 1);
+                        resultSetIndex[0] += 1;
+                        return resultSets[current];
+                    }
+                    if ("setString".equals(statementMethod.getName())) {
+                        params.add(String.valueOf(statementArgs[1]));
+                        return null;
+                    }
+                    if ("setInt".equals(statementMethod.getName())
+                        || "close".equals(statementMethod.getName())) {
+                        return null;
+                    }
+                    return defaultValue(statementMethod.getReturnType());
+                });
                 return statement;
             }
             if ("isClosed".equals(method.getName())) {

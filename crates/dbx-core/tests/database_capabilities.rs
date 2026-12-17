@@ -543,3 +543,50 @@ fn db2_declares_table_import_support() {
 
     assert!(db2.capabilities.table_import);
 }
+
+#[test]
+fn opengauss_declares_table_import_support() {
+    let manifest = driver_manifest();
+    let opengauss = manifest
+        .drivers
+        .iter()
+        .find(|driver| driver.db_type == DatabaseType::OpenGauss)
+        .expect("openGauss manifest entry");
+
+    assert!(opengauss.capabilities.table_import);
+    // The import wizard relies on these neighbouring capabilities; keep the
+    // openGauss block coherent so the entry surfaces stay reachable.
+    assert!(opengauss.capabilities.table_data_edit);
+    assert!(opengauss.capabilities.sql_file_execution);
+    assert!(opengauss.capabilities.data_transfer);
+}
+
+#[test]
+fn saphana_declares_table_import_support() {
+    let manifest = driver_manifest();
+    let hana = manifest
+        .drivers
+        .iter()
+        .find(|driver| driver.db_type == DatabaseType::SapHana)
+        .expect("SAP HANA manifest entry");
+
+    assert!(hana.capabilities.table_import);
+    // Import into an existing table needs table editing and SQL execution.
+    assert!(hana.capabilities.table_data_edit);
+    assert!(hana.capabilities.sql_file_execution);
+}
+
+#[test]
+fn oscar_declares_table_import_support() {
+    let manifest = driver_manifest();
+    let oscar =
+        manifest.drivers.iter().find(|driver| driver.db_type == DatabaseType::Oscar).expect("Oscar manifest entry");
+
+    assert_eq!(oscar.support_level, "operate");
+    assert!(oscar.capabilities.table_import);
+    // Database-level table import requires table creation (tableStructureEdit) alongside
+    // table data editing and SQL file execution.
+    assert!(oscar.capabilities.table_data_edit);
+    assert!(oscar.capabilities.table_structure_edit);
+    assert!(oscar.capabilities.sql_file_execution);
+}
